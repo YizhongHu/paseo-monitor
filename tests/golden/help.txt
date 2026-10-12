@@ -9,9 +9,7 @@ Subcommands:
       [--report-to <agent>] [--interval <s>] --deadline <when> \
       [--terminal TOK,TOK] [--report-on TOK,TOK] [--report-transitions] \
       [--with-reason] [--dwell <n-sweeps>] [--label k=v ...] \
-      [--provider <provider>] [--interval <s>] --deadline <when> \
-      [--prohibit <text>] [--failsafe] [--max-fires <n>] \
-      [--max-runs <n>] [--expires-in <duration>] [--no-start-report] \
+      [--prohibit <text>] [--max-fires <n>] [--no-start-report] \
       [--deliver paseo-queue|<command>]
   watch --script <file> --reason "<why no kind fits>" \
       --terminal TOK,TOK [same common options as --kind]
@@ -32,8 +30,6 @@ Subcommands:
       --all-agents lists every watch and owner before global removal.
   # rm reports owed active cancellations; reap remains silent.
   # --max-fires reports one exhausted event at the cap and keeps observing.
-  # --failsafe example: watch ... --failsafe --expires-in 5m --max-runs 1
-  # It schedules one bounded status/log check; it does not replace the probe.
   reap
       Drop watches and graveyard entries expired beyond the retention period.
   _sweep

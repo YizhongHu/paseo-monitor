@@ -49,9 +49,6 @@ print("%s nice_status=%s faults=%s fatal_error=%s effective_bytes_per_second=%s"
 PY
 )"
 PM_PY_HARVEST_LABELS='import json,sys; d=json.load(sys.stdin); d=d[0] if isinstance(d,list) and d else d; labels=d.get("Labels",d.get("labels",{})) if isinstance(d,dict) else {}; labels=labels if isinstance(labels,dict) else {}; print("|".join("%s=%s" % (k,str(labels[k]).replace("|"," ").replace("\n"," ")) for k in ("role","job","item","lane") if k in labels and labels[k] is not None))'
-PM_PY_SCHEDULE_ID='import json,sys; d=json.load(sys.stdin); d=d if isinstance(d,dict) else {}; print(d.get("id",d.get("scheduleId",d.get("schedule_id",""))))'
-PM_PY_CALLER_PROVIDER='import json,sys; d=json.load(sys.stdin); print(d.get("Provider",d.get("provider","")) if isinstance(d,dict) else "")'
-PM_PY_DEFAULT_PROVIDER='import json,sys; d=json.load(sys.stdin); print(next((str(x.get("provider","")) for x in d if isinstance(x,dict) and str(x.get("status","")).lower()=="available" and str(x.get("enabled","")).lower()=="enabled"),"") if isinstance(d,list) else "")'
 
 LC_ALL=C
 export LC_ALL
@@ -82,9 +79,7 @@ Subcommands:
       [--report-to <agent>] [--interval <s>] --deadline <when> \
       [--terminal TOK,TOK] [--report-on TOK,TOK] [--report-transitions] \
       [--with-reason] [--dwell <n-sweeps>] [--label k=v ...] \
-      [--provider <provider>] [--interval <s>] --deadline <when> \
-      [--prohibit <text>] [--failsafe] [--max-fires <n>] \
-      [--max-runs <n>] [--expires-in <duration>] [--no-start-report] \
+      [--prohibit <text>] [--max-fires <n>] [--no-start-report] \
       [--deliver paseo-queue|<command>]
   watch --script <file> --reason "<why no kind fits>" \
       --terminal TOK,TOK [same common options as --kind]
@@ -105,8 +100,6 @@ Subcommands:
       --all-agents lists every watch and owner before global removal.
   # rm reports owed active cancellations; reap remains silent.
   # --max-fires reports one exhausted event at the cap and keeps observing.
-  # --failsafe example: watch ... --failsafe --expires-in 5m --max-runs 1
-  # It schedules one bounded status/log check; it does not replace the probe.
   reap
       Drop watches and graveyard entries expired beyond the retention period.
   _sweep
@@ -962,97 +955,6 @@ pm_harvest_labels() {
     printf '%s\n' "$phl_labels"
 }
 
-pm_paseo_bin() {
-    # pm_paseo_bin <watch-dir> -- absolute `paseo`, snapshotted like every other
-    # helper. The sweeper's PATH is not the caller's, so a bare name here fails
-    # rc=127 under launchd exactly as the agent probe once did.
-    ppb_dir="$1"
-    PM_PASEO_BIN="$(pm_spec_value paseo_bin "$ppb_dir/spec" 2>/dev/null || printf '')"
-    [ -n "$PM_PASEO_BIN" ] && return 0
-    pm_resolve_binary paseo 2>/dev/null || return 1
-    PM_PASEO_BIN="$PM_RESOLVED_BINARY"
-    pm_spec_backfill "$ppb_dir" paseo_bin "$PM_PASEO_BIN" || :
-    return 0
-}
-
-pm_discover_provider() {
-    pdp_provider=""
-    pm_resolve_binary paseo 2>/dev/null || return 1
-    pdp_paseo="$PM_RESOLVED_BINARY"
-    if [ -n "${PASEO_AGENT_ID:-}" ]; then
-        pdp_json="$("$pdp_paseo" inspect "$PASEO_AGENT_ID" --json 2>/dev/null || printf '')"
-        [ -n "$pdp_json" ] && pdp_provider="$(printf '%s' "$pdp_json" | "$PM_PYTHON" -c "$PM_PY_CALLER_PROVIDER" 2>/dev/null || printf '')"
-    fi
-    if [ -z "$pdp_provider" ]; then
-        pdp_json="$("$pdp_paseo" provider ls --json 2>/dev/null || printf '')"
-        [ -n "$pdp_json" ] && pdp_provider="$(printf '%s' "$pdp_json" | "$PM_PYTHON" -c "$PM_PY_DEFAULT_PROVIDER" 2>/dev/null || printf '')"
-    fi
-    [ -n "$pdp_provider" ] || return 1
-    printf '%s\n' "$pdp_provider"
-}
-
-pm_schedule_create() {
-    # pm_schedule_create <watch-dir> <every> <max-runs> <expires-in> <prompt> <provider>.
-    psc_dir="$1"
-    psc_every="$2"
-    psc_max_runs="$3"
-    psc_expires="$4"
-    psc_prompt="$5"
-    psc_provider="$6"
-    [ -n "$psc_provider" ] || {
-        PM_SCHEDULE_ERROR=PROVIDER_UNAVAILABLE
-        return 2
-    }
-    PM_SCHEDULE_ERROR=""
-    psc_out="$psc_dir/.failsafe.stdout"
-    psc_err="$psc_dir/.failsafe.stderr"
-    pm_paseo_bin "$psc_dir" || {
-        PM_SCHEDULE_ERROR=HELPER_NOT_FOUND
-        printf 'paseo-monitor: required helper not found: paseo (--failsafe)\n' >&2
-        return 127
-    }
-    pm_run_with_timeout "$PM_PROBE_TIMEOUT" "$psc_out" "$psc_err" \
-        "$PM_PASEO_BIN" schedule create "$psc_prompt" --every "$psc_every" \
-        --max-runs "$psc_max_runs" --expires-in "$psc_expires" \
-        --provider "$psc_provider" --json
-    psc_rc=$?
-    if [ "$psc_rc" -ne 0 ]; then
-        PM_SCHEDULE_ERROR="$(sed -n 's/.*\(MISSING_PROVIDER\).*/\1/p' "$psc_err" 2>/dev/null | sed -n '1p')"
-        [ -n "$PM_SCHEDULE_ERROR" ] || PM_SCHEDULE_ERROR=SCHEDULE_CREATE_FAILED
-        [ -s "$psc_err" ] && cat "$psc_err" >&2
-        rm -f "$psc_out" "$psc_err"
-        return "$psc_rc"
-    fi
-    psc_id="$("$PM_PYTHON" -c "$PM_PY_SCHEDULE_ID" < "$psc_out" 2>/dev/null || printf '')"
-    case "$psc_id" in
-        ''|*[!A-Za-z0-9._:-]*) psc_id="$(sed -n 's/.*\"id\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p' "$psc_out" | sed -n '1p')" ;;
-    esac
-    rm -f "$psc_out" "$psc_err"
-    [ -n "$psc_id" ] || return 1
-    pm_atomic_write "$psc_dir/failsafe" "$psc_id" || return 1
-    log_line "$psc_dir" FAILSAFE-CREATED "schedule=$psc_id every=$psc_every max-runs=$psc_max_runs expires-in=$psc_expires" || :
-    return 0
-}
-
-pm_clear_failsafe() {
-    # pm_clear_failsafe <watch-dir> -- remove the daemon schedule after delivery.
-    pcf_dir="$1"
-    [ -f "$pcf_dir/failsafe" ] || return 0
-    pcf_id="$(cat "$pcf_dir/failsafe" 2>/dev/null || printf '')"
-    [ -n "$pcf_id" ] || return 0
-    pm_paseo_bin "$pcf_dir" || {
-        log_line "$pcf_dir" FAILSAFE-DELETE-FAILED "schedule=$pcf_id paseo not resolvable" || :
-        return 0
-    }
-    if "$PM_PASEO_BIN" schedule delete "$pcf_id" >/dev/null 2>&1; then
-        rm -f "$pcf_dir/failsafe"
-        log_line "$pcf_dir" FAILSAFE-DELETED "schedule=$pcf_id" || :
-    else
-        log_line "$pcf_dir" FAILSAFE-DELETE-FAILED "schedule=$pcf_id" || :
-    fi
-    return 0
-}
-
 pm_report_value() {
     # pm_report_value <value> <bytes> -- cap untrusted envelope fields.
     printf '%s' "$1" | tr '\n' ' ' | cut -c1-"$2"
@@ -1307,7 +1209,6 @@ pm_sweep_watch() {
                         *) set_state "$psw_dir" active || : ;;
                     esac
                 fi
-                [ "$psw_state" = delivery-failed ] && case "$psw_pending" in *class=terminal*) pm_clear_failsafe "$psw_dir" ;; esac
                 log_line "$psw_dir" DELIVERY-RETRY "$(printf '%s' "$psw_pending" | cut -c1-256)" || :
                 psw_state="$(cat "$psw_dir/state" 2>/dev/null || printf 'active')"
                 pm_announce_exhaustion "$psw_dir" || :
@@ -1399,10 +1300,7 @@ pm_sweep_watch() {
                         pm_report_event "$psw_dir" "$(pm_terminal_token "$psw_new" "$(pm_spec_value terminal "$psw_dir/spec")" && printf terminal || printf transition)" "$psw_old" "$psw_new" "$psw_detail" || :
                     fi
                     if pm_terminal_token "$psw_new" "$(pm_spec_value terminal "$psw_dir/spec")"; then
-                        if [ ! -f "$psw_dir/undelivered" ]; then
-                            set_state "$psw_dir" terminal || :
-                            pm_clear_failsafe "$psw_dir"
-                        fi
+                        [ -f "$psw_dir/undelivered" ] || set_state "$psw_dir" terminal || :
                     fi
                 fi
             fi
@@ -1534,7 +1432,6 @@ pm_watch_main() {
             --script) [ "$#" -ge 2 ] || { echo "paseo-monitor: --script needs a value" >&2; return 2; }; pwm_script="$2"; shift 2 ;;
             --reason) [ "$#" -ge 2 ] || { echo "paseo-monitor: --reason needs a value" >&2; return 2; }; pwm_reason="$2"; shift 2 ;;
             --report-to) [ "$#" -ge 2 ] || { echo "paseo-monitor: --report-to needs a value" >&2; return 2; }; pwm_report_to="$2"; shift 2 ;;
-            --provider) [ "$#" -ge 2 ] || { echo "paseo-monitor: --provider needs a value" >&2; return 2; }; pwm_provider="$2"; shift 2 ;;
             --interval) [ "$#" -ge 2 ] || { echo "paseo-monitor: --interval needs a value" >&2; return 2; }; pwm_interval="$2"; shift 2 ;;
             --deadline) [ "$#" -ge 2 ] || { echo "paseo-monitor: --deadline is required" >&2; return 2; }; pwm_deadline="$2"; shift 2 ;;
             --terminal) [ "$#" -ge 2 ] || { echo "paseo-monitor: --terminal needs a value" >&2; return 2; }; pwm_terminal="$2"; pwm_terminal_set=1; shift 2 ;;
@@ -1544,10 +1441,8 @@ pm_watch_main() {
             --context) [ "$#" -ge 2 ] || { echo "paseo-monitor: --context needs a value" >&2; return 2; }; pwm_context="$2"; shift 2 ;;
             --context-file) [ "$#" -ge 2 ] || { echo "paseo-monitor: --context-file needs a value" >&2; return 2; }; [ -f "$2" ] || { echo "paseo-monitor: context file not found: $2" >&2; return 2; }; pwm_context="$(cat "$2")"; shift 2 ;;
             --label) [ "$#" -ge 2 ] || { echo "paseo-monitor: --label needs k=v" >&2; return 2; }; case "$2" in *=*) pwm_labels="${pwm_labels}${pwm_labels:+|}$2" ;; *) echo "paseo-monitor: --label requires k=v" >&2; return 2 ;; esac; shift 2 ;;
-            --max-runs) [ "$#" -ge 2 ] || { echo "paseo-monitor: --max-runs needs a value" >&2; return 2; }; pwm_max_runs="$2"; shift 2 ;;
-            --expires-in) [ "$#" -ge 2 ] || { echo "paseo-monitor: --expires-in needs a duration" >&2; return 2; }; pwm_expires_in="$2"; shift 2 ;;
             --prohibit) [ "$#" -ge 2 ] || { echo "paseo-monitor: --prohibit needs a value" >&2; return 2; }; pwm_prohibit="$2"; shift 2 ;;
-            --failsafe) pwm_failsafe=1; shift ;;
+            --failsafe|--provider|--max-runs|--expires-in) echo "paseo-monitor: $1 was removed: paseo-monitor no longer creates failsafe schedules; the caller owns any liveness backstop" >&2; return 2 ;;
             --max-fires) [ "$#" -ge 2 ] || { echo "paseo-monitor: --max-fires needs a value" >&2; return 2; }; pwm_max_fires="$2"; shift 2 ;;
             --no-start-report) pwm_start_report=0; shift ;;
             --deliver) [ "$#" -ge 2 ] || { echo "paseo-monitor: --deliver needs a command" >&2; return 2; }; pwm_deliver="$2"; shift 2 ;;
@@ -1628,12 +1523,6 @@ pm_watch_main() {
     pm_valid_uint "$pwm_interval" || { echo "paseo-monitor: interval must be an integer" >&2; return 2; }
     [ "$pwm_interval" -ge "$pwm_floor" ] || { echo "paseo-monitor: interval $pwm_interval is below $pwm_kind floor $pwm_floor" >&2; return 2; }
     pm_valid_uint "$pwm_dwell" || { echo "paseo-monitor: dwell must be an integer" >&2; return 2; }
-    pm_valid_uint "$pwm_max_runs" || { echo "paseo-monitor: max-runs must be an integer" >&2; return 2; }
-    [ "$pwm_max_runs" -gt 0 ] || { echo "paseo-monitor: max-runs must be greater than zero" >&2; return 2; }
-    if [ -n "$pwm_expires_in" ] && [ "$pwm_failsafe" -ne 1 ]; then
-        echo "paseo-monitor: --expires-in requires --failsafe" >&2
-        return 2
-    fi
     pwm_harvested_labels="$(pm_harvest_labels)"
     [ -n "$pwm_harvested_labels" ] && pwm_labels="${pwm_harvested_labels}${pwm_labels:+|}$pwm_labels"
     pm_valid_uint "$pwm_max_fires" || { echo "paseo-monitor: max-fires must be an integer" >&2; return 2; }
@@ -1729,22 +1618,6 @@ labels=$pwm_labels"
         pm_atomic_write "$pwm_dir/nextDue" "$pwm_next" || { rm -rf "$pwm_dir"; return 1; }
     fi
     printf 'watch %s registered: token=%s\n' "$pwm_id" "$PM_PARSED_TOKEN"
-    if [ "$pwm_failsafe" -eq 1 ]; then
-        if [ -z "$pwm_provider" ]; then
-            pwm_provider="$(pm_discover_provider 2>/dev/null || printf '')"
-        fi
-        [ -n "$pwm_provider" ] && pm_spec_backfill "$pwm_dir" provider "$pwm_provider" || :
-        pwm_failsafe_expires="$pwm_expires_in"
-        if [ -z "$pwm_failsafe_expires" ]; then
-            pwm_failsafe_delay=$((pwm_deadline_epoch - pwm_now))
-            pwm_failsafe_expires="${pwm_failsafe_delay}s"
-        fi
-        pwm_failsafe_prompt="paseo-monitor status $pwm_id before anything else; then inspect paseo-monitor log $pwm_id. PROHIBITIONS: ${pwm_prohibit:-"(none)"}"
-        if ! pm_schedule_create "$pwm_dir" "$pwm_failsafe_expires" "$pwm_max_runs" "$pwm_failsafe_expires" "$pwm_failsafe_prompt" "$pwm_provider"; then
-            printf 'paseo-monitor: WARN failsafe schedule not created (%s); caller owns the liveness backstop\n' \
-                "${PM_SCHEDULE_ERROR:-SCHEDULE_CREATE_FAILED}" >&2
-        fi
-    fi
     log_line "$pwm_dir" REGISTER "token=$PM_PARSED_TOKEN" "detail=$PM_PARSED_DETAIL" || :
     pwm_trigger="$(pm_trigger_state)"
     log_line "$pwm_dir" TRIGGER "$pwm_trigger" || :
@@ -1752,10 +1625,7 @@ labels=$pwm_labels"
     if [ "$pwm_sandbox" -eq 0 ]; then
         if pm_terminal_token "$PM_PARSED_TOKEN" "$pwm_terminal"; then
             pm_report_event "$pwm_dir" terminal "(none)" "$PM_PARSED_TOKEN" "$PM_PARSED_DETAIL" || :
-            if [ ! -f "$pwm_dir/undelivered" ]; then
-                set_state "$pwm_dir" terminal || :
-                pm_clear_failsafe "$pwm_dir"
-            fi
+            [ -f "$pwm_dir/undelivered" ] || set_state "$pwm_dir" terminal || :
         elif [ "$pwm_start_report" -eq 1 ]; then
             pm_report_event "$pwm_dir" started "(none)" "$PM_PARSED_TOKEN" "$PM_PARSED_DETAIL" 1 0 || :
             [ -f "$pwm_dir/undelivered" ] && set_state "$pwm_dir" active || :
@@ -1767,14 +1637,6 @@ labels=$pwm_labels"
         printf 'delivery is best-effort; caller owns the liveness backstop\n'
     else
         printf 'delivery=none-configured; reports recorded locally only\n'
-    fi
-    if [ -f "$pwm_dir/failsafe" ]; then
-        printf 'failsafe schedule=%s\n' "$(cat "$pwm_dir/failsafe")"
-    else
-        pwm_fallback_expires="$((pwm_deadline_epoch - pwm_now))s"
-        pwm_fallback_prompt="paseo-monitor status $pwm_id before anything else; then inspect paseo-monitor log $pwm_id. PROHIBITIONS: ${pwm_prohibit:-"(none)"}"
-        printf 'paseo schedule create %s --every %s --max-runs 1 --expires-in %s --json\n' \
-            "$(pm_remote_shell_quote "$pwm_fallback_prompt")" "$pwm_fallback_expires" "$pwm_fallback_expires"
     fi
 }
  
@@ -1959,7 +1821,6 @@ pm_teardown_watch() {
     # fired leaves a caller waiting forever, which is the gap worth closing.
     ptw_dir="$1"
     ptw_state="$(cat "$ptw_dir/state" 2>/dev/null || printf 'active')"
-    pm_clear_failsafe "$ptw_dir" || :
     case "$ptw_state" in terminal|expired) return 0 ;; esac
     ptw_last="$(cat "$ptw_dir/last" 2>/dev/null || printf 'UNOBSERVED')"
     pm_report_event "$ptw_dir" watch-removed "" "" \
@@ -2079,7 +1940,6 @@ pm_reap() {
         pm_valid_uint "$preap_deadline" || continue
         [ "$preap_now" -ge "$preap_deadline" ] || continue
         [ "$((preap_now - preap_deadline))" -ge "$preap_retention" ] || continue
-        pm_clear_failsafe "$preap_dir" || :
         rm -rf "$preap_dir"
         preap_count=$((preap_count + 1))
     done

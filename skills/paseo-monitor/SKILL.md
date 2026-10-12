@@ -15,8 +15,7 @@ executable. The prior POSIX shell implementation remains at
 `bin/paseo-monitor.sh` as the one-release rollback path.
 
 Prefer this observe-half beside `paseo-queue`, which handles ordered delivery.
-Prefer it over `monitor-with-subagent` when a dumb probe suffices. For cluster
-work, read `cluster-access`: cadence is bounded by facility policy.
+For cluster work, read `cluster-access`: cadence is bounded by facility policy.
 
 ## Minimum viable watch
 
@@ -66,20 +65,9 @@ create a new watch, but cannot recover the removed watch's `report_to`,
 `deliver`, `context`, `prohibit`, `labels`, or `deadline` into that new
 registration.
 
-For a failsafe schedule, `watch` accepts `--provider <provider>` and
-`--provider <provider>/<model>`. If omitted, it uses the calling agent's
-provider, then the first available and enabled provider.
-
-Concrete bounded example:
-
-```sh
-paseo-monitor watch --kind slurm --host cannon --job 24211558 \
-  --deadline +3600 --failsafe --expires-in 5m --max-runs 1
-```
-
-This schedules one follow-up to inspect `status` and `log`. It is a liveness
-backstop only: it does not run the probe or guarantee delivery, and its
-pointer cannot supply missing observation state or routing.
+The tool never creates Paseo schedules or spawns agents. The former
+`--failsafe`, `--provider`, `--max-runs`, and `--expires-in` options are
+removed and rejected with exit 2.
 
 ## Reports
 
@@ -105,8 +93,6 @@ and `exhausted`) bypass `--report-on` and `--report-transitions`. A registration
 delivery failure warns with the backend's stderr and records `undelivered`.
 Transient failures leave the watch active for retry; a queue exit 2 containing
 `no agent matches` marks it `unroutable` and stops sweeping until `poke`.
-A clean `started` delivery does not clear `--failsafe`; only terminal delivery
-clears it.
 
 Removing a watch that already reported stays silent; terminal, expired, and
 parked watches have already reported. `reap` stays silent because it removes
@@ -177,7 +163,7 @@ Other common watch options are `--max-fires N`, `--no-start-report`, and
 `--deliver paseo-queue|COMMAND`; the complete syntax is shown by
 `paseo-monitor --help`.
 
-### Labels, prohibitions, and failsafe
+### Labels and prohibitions
 
 At registration the tool harvests `role`, `job`, `item`, and `lane` from the
 caller's Paseo agent metadata when the CLI exposes them, and echoes them in
@@ -187,38 +173,21 @@ does not expose labels in `inspect --json`, harvesting is empty and explicit
 `--label` remains the reliable path.
 
 `--prohibit` is an opaque courier field. It is copied into the fixed,
-front-loaded `PROHIBITIONS` report slot and into an optional failsafe prompt;
-the tool does not interpret or enforce it. Use it only for unconditional,
+front-loaded `PROHIBITIONS` report slot; the tool does not interpret or enforce it. Use it only for unconditional,
 target-scoped constraints such as “never scancel job 42124320”. Conditional
 or situational constraints belong in Task Orchestrator notes, referenced by a
 pointer. Without the prohibition, a fresh context may helpfully retry.
-
-`--failsafe` creates a bounded one-shot Paseo schedule. Use `--max-runs` and
-`--expires-in` to bound it; the default is one run expiring at the watch
-deadline. The schedule prompt contains only the watch id, the `status`/`log`
-procedure, and the copied prohibition text—never routing or state. A clean
-terminal report removes the schedule. If schedule creation fails, registration
-warns, still prints the watch id, exits 0, and prints a `paseo schedule create`
-fallback. The emitted fallback currently omits `--provider`; if the installed
-Paseo CLI requires one, add an available provider before running it. The
-optional Layer 4 backstop must never take down Layer 1 observation.
-A provider can be selected with `--provider <provider>` or
-`--provider <provider>/<model>`; without it, the caller's provider is used,
-then the first available and enabled provider. If the failsafe fires, run
-`paseo-monitor status <id>` before anything else.
 
 ## Required liveness ritual
 
 Treat this as one caller-owned backstop, not separate optional habits:
 
-1. Register the watch with `--failsafe` when the surrounding workflow has a
-   failsafe path.
-2. At every turn start, run `paseo-monitor status`. Its `last-sweep-age` header
+1. At every turn start, run `paseo-monitor status`. Its `last-sweep-age` header
    lets the caller detect a dead or stale sweeper.
-3. When the tool reports a terminal change, it clears its own schedule by
-   retaining the terminal state and no longer probing it.
-4. If the caller's failsafe fires first, run `paseo-monitor status <id>` before
-   doing anything else, then inspect `paseo-monitor log <id>`.
+2. When the tool reports a terminal change, it retains the terminal state and
+   stops probing that watch.
+3. If the caller's own heartbeat fires first, run `paseo-monitor status <id>`
+   before doing anything else, then inspect `paseo-monitor log <id>`.
 
 Delivery is best-effort. A report in the watch log is evidence that observation
 and report recording happened; it is not evidence that another process acted.

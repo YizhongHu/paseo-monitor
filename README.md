@@ -31,8 +31,7 @@ start, so only the terminal report is emitted. `started` is exempt from
 
 Terminal, health, deadline, cancellation, and exhaustion reports bypass
 `--report-on` and `--report-transitions`; intermediate transitions remain
-opt-in. A clean `started` delivery does not clear `--failsafe`; only terminal
-delivery does. If the delivery backend refuses the registration report, the
+opt-in. If the delivery backend refuses the registration report, the
 watch remains active, warns with the backend's stderr, records `undelivered`,
 and retries on the next sweep. A queue delivery that returns exit 2 with
 `no agent matches` is instead marked `unroutable`: sweeping stops until the
@@ -83,8 +82,7 @@ paseo-monitor _sweep
 `--deadline <when>` is required for every watch; malformed deadline values are rejected separately.
 
 Common watch options include `--report-transitions`, `--report-on TOK,TOK`,
-`--label k=v`, `--prohibit TEXT`, `--failsafe`, `--provider PROVIDER[/MODEL]`,
-`--max-fires N`, `--max-runs N`, `--expires-in DURATION`, and
+`--label k=v`, `--prohibit TEXT`, `--max-fires N`, and
 `--no-start-report`. `--with-reason` is the Slurm reason-detail switch;
 reason tokens in `--report-on` derive it automatically. Slurm and PBS have
 120-second floors; their defaults are 600 seconds terminal-only and 300
@@ -121,23 +119,9 @@ Job-id-keyed watches cannot observe a target that never entered the queue.
 `status` still lists all live watches. Without `PASEO_AGENT_ID`, `--mine`
 fails rather than guessing an owner.
 
-`--failsafe` creates a bounded one-shot Paseo schedule in the daemon. For
-example, `paseo-monitor watch --kind slurm --host cannon --job 24211558
---deadline +3600 --failsafe --expires-in 5m --max-runs 1` schedules one
-bounded follow-up that tells a fresh agent to inspect `status` and `log`.
-It is only a liveness backstop: it does not replace the observation probe,
-guarantee delivery, or reconstruct state or routing from its pointer. Its
-pointer-only prompt contains the watch id, the `status`/`log` procedure, and
-the opaque prohibition text, never routing or state. A clean `started` report
-leaves the schedule in place; a clean terminal report removes it. Use
-`--max-runs` and `--expires-in` for explicit bounds; without them, one run
-expires at the watch deadline. If schedule creation fails, registration warns,
-still prints the watch id, exits 0, and prints a `paseo schedule create`
-fallback. The emitted fallback currently omits `--provider`; if the installed
-Paseo CLI requires one, add an available provider before running it. The
-optional Layer 4 backstop must never take down Layer 1 observation.
-`--provider PROVIDER[/MODEL]` selects the schedule provider; without it, the
-caller's provider is used, then the first available and enabled provider.
+The tool never creates Paseo schedules or spawns agents. The former
+`--failsafe`, `--provider`, `--max-runs`, and `--expires-in` options are
+removed and rejected with exit 2; the caller owns any liveness backstop.
 
 At registration the tool attempts to harvest the caller's `role`, `job`,
 `item`, and `lane` labels from `paseo inspect "$PASEO_AGENT_ID" --json` when

@@ -16,7 +16,7 @@ assert_grep "$SANDBOX/kinds" 'example: paseo-monitor watch --kind file-exists --
 printf '%s\n' "$help" > "$SANDBOX/help"
 assert_grep "$SANDBOX/help" '--deadline <when>' "help marks deadline required"
 assert_grep "$SANDBOX/help" 'status \[--mine|<id>\]' "help documents ownership filter"
-assert_grep "$SANDBOX/help" '--failsafe example: watch \.\.\. --failsafe --expires-in 5m --max-runs 1' "help explains bounded failsafe"
+if grep -Eq -- '--failsafe|--provider|--max-runs|--expires-in' "$SANDBOX/help"; then fail "help still documents removed failsafe options"; fi
 assert_grep "$SANDBOX/help" 'example: paseo-monitor watch --kind file-exists --path /scratch/run/receipt --deadline +3600' "help receipt invocation"
 script_help="$(printf '%s\n' "$help" | sed -n '/^  watch --script/,/^      Register/p')"
 assert_grep "$SANDBOX/help" '--terminal TOK,TOK \[same common options as --kind\]' "script terminal synopsis"

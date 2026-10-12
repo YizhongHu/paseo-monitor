@@ -18,7 +18,7 @@ EOF
 chmod +x "$SANDBOX/deliver"
 
 mock_ssh_script "0${tab}COMPLETED"
-script_reg="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'terminal registration test' --terminal DONE --report-transitions --max-fires 1 --failsafe --provider claude --max-runs 1 --expires-in 5m --deliver "$SANDBOX/deliver" --deadline +1)" || fail "terminal script registration failed"
+script_reg="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'terminal registration test' --terminal DONE --report-transitions --max-fires 1 --deliver "$SANDBOX/deliver" --deadline +1)" || fail "terminal script registration failed"
 script_id=$(printf '%s\n' "$script_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
 script_dir="$PM_HOME/watches/$script_id"
 assert_eq "$(cat "$script_dir/last")" DONE "script terminal token recorded"
@@ -27,8 +27,6 @@ assert_eq "$(cat "$script_dir/fires")" 2 "script terminal and exhaustion reports
 assert_eq "$(grep -c ' REPORT ' "$script_dir/log")" 2 "script terminal report count"
 assert_grep "$script_dir/log" 'class=exhausted.*new=MAX-FIRES-REACHED' "script exhaustion envelope"
 assert_grep "$MOCK_DIR/report" 'class=terminal.*new=DONE' "script terminal envelope"
-assert_grep "$MOCK_DIR/calls.log" 'paseo schedule delete ' "immediate failsafe cleanup"
-[ ! -f "$script_dir/failsafe" ] || fail "immediate terminal retains failsafe marker"
 
 printf '0\n' > "$script_dir/nextDue"
 printf '%s\n' "$(sed 's/^deadline=.*/deadline=0/' "$script_dir/spec")" > "$script_dir/spec"

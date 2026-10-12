@@ -1951,9 +1951,7 @@ Subcommands:
       [--report-to <agent>] [--interval <s>] --deadline <when> \\
       [--terminal TOK,TOK] [--report-on TOK,TOK] [--report-transitions] \\
       [--with-reason] [--dwell <n-sweeps>] [--label k=v ...] \\
-      [--provider <provider>] [--interval <s>] --deadline <when> \\
-      [--prohibit <text>] [--failsafe] [--max-fires <n>] \\
-      [--max-runs <n>] [--expires-in <duration>] [--no-start-report] \\
+      [--prohibit <text>] [--max-fires <n>] [--no-start-report] \\
       [--deliver paseo-queue|<command>]
   watch --script <file> --reason "<why no kind fits>" \\
       --terminal TOK,TOK [same common options as --kind]
@@ -1974,8 +1972,6 @@ Subcommands:
       --all-agents lists every watch and owner before global removal.
   # rm reports owed active cancellations; reap remains silent.
   # --max-fires reports one exhausted event at the cap and keeps observing.
-  # --failsafe example: watch ... --failsafe --expires-in 5m --max-runs 1
-  # It schedules one bounded status/log check; it does not replace the probe.
   reap
       Drop watches and graveyard entries expired beyond the retention period.
   _sweep
@@ -2039,10 +2035,9 @@ def _cli_args(values):
     }
     takes = {
         "--kind": "kind", "--script": "script", "--reason": "reason",
-        "--report-to": "report_to", "--provider": "provider",
+        "--report-to": "report_to",
         "--interval": "interval", "--deadline": "deadline", "--terminal": "terminal",
         "--report-on": "report_on", "--dwell": "dwell", "--context": "context",
-        "--max-runs": "max_runs", "--expires-in": "expires_in",
         "--prohibit": "prohibit", "--max-fires": "max_fires", "--deliver": "deliver",
         "--host": "host", "--job": "job", "--task": "task", "--agent": "agent",
         "--path": "path", "--remote": "remote", "--ref": "ref", "--repo": "repo",
@@ -2050,10 +2045,10 @@ def _cli_args(values):
     }
     missing = {
         "--kind": "a value", "--script": "a value", "--reason": "a value",
-        "--report-to": "a value", "--provider": "a value", "--interval": "a value",
+        "--report-to": "a value", "--interval": "a value",
         "--deadline": "is required", "--terminal": "a value", "--report-on": "a value",
-        "--dwell": "a value", "--context": "a value", "--max-runs": "a value",
-        "--expires-in": "a duration", "--prohibit": "a value", "--max-fires": "a value",
+        "--dwell": "a value", "--context": "a value",
+        "--prohibit": "a value", "--max-fires": "a value",
         "--deliver": "a command", "--host": "a value", "--job": "a value",
         "--task": "a value", "--agent": "a value", "--path": "a value",
         "--remote": "a value", "--ref": "a value", "--repo": "a value", "--pr": "a value",
@@ -2068,9 +2063,9 @@ def _cli_args(values):
         elif option == "--no-start-report":
             parsed["start_report"] = "0"
             index += 1
-        elif option == "--failsafe":
-            parsed["failsafe"] = "1"
-            index += 1
+        elif option in ("--failsafe", "--provider", "--max-runs", "--expires-in"):
+            raise ValueError("%s was removed: paseo-monitor no longer creates failsafe "
+                             "schedules; the caller owns any liveness backstop" % option)
         elif option == "--label":
             if index + 1 >= len(values):
                 raise ValueError("--label needs k=v")
@@ -2106,35 +2101,6 @@ def _cli_args(values):
     return parsed
 
 
-def _discover_provider(config):
-    try:
-        paseo = resolve_binary("paseo")
-    except FileNotFoundError:
-        return ""
-    inspect_id = os.environ.get("PASEO_AGENT_ID", "")
-    if inspect_id:
-        result = run_probe((paseo, "inspect", inspect_id, "--json"), config=config)
-        if result.returncode == 0:
-            try:
-                value = json.loads(result.stdout.decode("utf-8", "replace"))
-                provider = value.get("Provider", value.get("provider", "")) if isinstance(value, dict) else ""
-                if provider:
-                    return str(provider)
-            except (ValueError, TypeError):
-                pass
-    result = run_probe((paseo, "provider", "ls", "--json"), config=config)
-    if result.returncode == 0:
-        try:
-            value = json.loads(result.stdout.decode("utf-8", "replace"))
-            if isinstance(value, list):
-                for row in value:
-                    if isinstance(row, dict) and str(row.get("status", "")).lower() == "available" and str(row.get("enabled", "")).lower() == "enabled":
-                        return str(row.get("provider", ""))
-        except (ValueError, TypeError):
-            pass
-    return ""
-
-
 def _self_heal_trigger():
     """Reinstall a missing/stale launchd agent before returning to the caller."""
     plist = Path.home() / "Library" / "LaunchAgents" / "com.paseo-monitor.sweep.plist"
@@ -2160,34 +2126,6 @@ def _self_heal_trigger():
                        check=False)
 
 
-def _failsafe(config, directory, provider, expires, max_runs, prompt):
-    if not provider:
-        return ""
-    spec = read_spec(directory / "spec")
-    try:
-        paseo = spec.get("paseo_bin") or resolve_binary("paseo")
-    except FileNotFoundError:
-        return ""
-    result = run_probe(
-        (paseo, "schedule", "create", prompt, "--every", expires,
-         "--max-runs", max_runs, "--expires-in", expires,
-         "--provider", provider, "--json"), config=config,
-    )
-    if result.returncode:
-        return ""
-    try:
-        data = json.loads(result.stdout.decode("utf-8", "replace"))
-        schedule_id = data.get("id", data.get("scheduleId", data.get("schedule_id", ""))) if isinstance(data, dict) else ""
-    except (ValueError, TypeError):
-        schedule_id = ""
-    if schedule_id:
-        atomic_write(directory / "failsafe", schedule_id)
-        log_line(directory, "FAILSAFE-CREATED", "schedule=%s every=%s max-runs=%s expires-in=%s" %
-                 (schedule_id, expires, max_runs, expires), config=config)
-        return str(schedule_id)
-    return ""
-
-
 def _cli_watch(args, config):
     try:
         values = _cli_args(args)
@@ -2210,8 +2148,6 @@ def _cli_watch(args, config):
             return _cli_error("--reason is mandatory with --script")
         if values["script"] and "--terminal" not in args:
             return _cli_error("--terminal is mandatory with --script")
-        if values["expires_in"] and values["failsafe"] != "1":
-            return _cli_error("--expires-in requires --failsafe")
         if values["report_on"] and ":" in values["report_on"]:
             values["with_reason"] = "1"
         watch_id, observation = register_watch(values, config=config)
@@ -2229,24 +2165,6 @@ def _cli_watch(args, config):
         return 1
     _self_heal_trigger()
     print("watch %s registered: token=%s" % (watch_id, observation.token))
-    if values.get("failsafe") == "1":
-        provider = values.get("provider") or _discover_provider(config)
-        if provider:
-            update_spec(config.home / "watches" / watch_id / "spec", "provider", provider)
-        expires = values.get("expires_in") or "%ss" % max(
-            0, _uint(values.get("deadline"), pm_now()) - _uint(values.get("registered"), pm_now())
-        )
-        prompt = "paseo-monitor status %s before anything else; then inspect paseo-monitor log %s. PROHIBITIONS: %s" % (
-            watch_id, watch_id, _report_value(values.get("prohibit")) or "(none)"
-        )
-        directory = config.home / "watches" / watch_id
-        schedule = _failsafe(config, directory, provider, expires, values.get("max_runs", "1"), prompt)
-        if schedule:
-            print("failsafe schedule=%s" % schedule)
-        else:
-            print("paseo-monitor: WARN failsafe schedule not created (SCHEDULE_CREATE_FAILED); caller owns the liveness backstop", file=sys.stderr)
-            print("paseo schedule create %s --every %s --max-runs 1 --expires-in %s --provider %s --json" %
-                  (_shell_quote(prompt), expires, expires, provider or "<provider>"))
     if values.get("deliver"):
         print("delivery is best-effort; caller owns the liveness backstop")
     else:

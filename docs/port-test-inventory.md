@@ -46,12 +46,10 @@ fixture writes now use plain shell (`printf` redirects), and time fixtures use
 - `t-18-globus.sh`
 - `t-19-file-exists.sh`
 - `t-21-harvest.sh`
-- `t-22-failsafe.sh`
+- `t-22-failsafe-removed.sh`
 - `t-23-fast-terminal.sh`
 - `t-24-cancellation.sh`
 - `t-25-started-report.sh`
-- `t-26-failsafe-failure.sh`
-- `t-27-provider.sh`
 - `t-30-ownership.sh`
 
 `t-08-sweeper.sh` previously sourced `acquire_lock` only to hold the global

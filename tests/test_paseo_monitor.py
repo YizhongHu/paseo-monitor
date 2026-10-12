@@ -1013,22 +1013,26 @@ class PublicCliFixTests(unittest.TestCase):
         self.assertFalse(grave.exists())
         self.assertFalse((self.root / "watches" / watch_id).exists())
 
-    def test_failsafe_fallback_prints_provider_or_placeholder(self):
+    def test_removed_failsafe_options_are_rejected(self):
         paseo = self.bin / "paseo"
-        paseo.write_text("#!/bin/sh\nprintf 'schedule failed\\n' >&2\nexit 9\n")
+        calls = self.root / "paseo-calls"
+        paseo.write_text("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %s\nexit 9\n" % calls)
         paseo.chmod(0o700)
         env = dict(os.environ)
         env["PASEO_MONITOR_HOME"] = str(self.root)
         env["PATH"] = str(self.bin) + os.pathsep + os.path.dirname(sys.executable)
-        result = subprocess.run(
-            [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
-             "--reason", "failsafe", "--terminal", "DONE", "--failsafe",
-             "--provider", "provider-a", "--deadline", "+300"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, check=False,
-        )
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("--provider provider-a", result.stdout)
+        for option in (["--failsafe"], ["--provider", "provider-a"],
+                       ["--max-runs", "1"], ["--expires-in", "5m"]):
+            result = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
+                 "--reason", "failsafe", "--terminal", "DONE"] + option +
+                ["--deadline", "+300"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("%s was removed" % option[0], result.stderr)
+        self.assertFalse(calls.exists())
 
     def test_p2_golden_fixtures_against_python_entrypoint(self):
         env = dict(os.environ)
