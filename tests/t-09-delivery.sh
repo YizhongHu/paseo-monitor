@@ -209,6 +209,19 @@ assert_eq "$(grep -c '^paseo send ' "$MOCK_DIR/calls.log")" 1 "20th sweep retrie
 $PMT_BIN poke "$backoff_id" >/dev/null || fail "poke after backoff failed"
 assert_eq "$(cat "$backoff_dir/state")" terminal "poke recovers delivery-failed watch"
 
+# Pre-upgrade pending terminal report without undelivered_class still ends terminal after retry.
+printf 'RUNNING\n' > "$SANDBOX/mode"
+legacy_pending_reg="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'legacy pending marker test' --terminal DONE --no-start-report --report-to agent-123 --deadline +300)" || fail "legacy pending registration failed"
+legacy_pending_id=$(printf '%s\n' "$legacy_pending_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+legacy_pending_dir="$PM_HOME/watches/$legacy_pending_id"
+printf 'DONE\n' > "$SANDBOX/mode"
+MOCK_SEND_RC=1 MOCK_SEND_ERR="transient" $PMT_BIN _sweep 2>/dev/null || true
+assert_eq "$(cat "$legacy_pending_dir/state")" delivery-failed "legacy pending initial failure"
+rm -f "$legacy_pending_dir/undelivered_class"
+$PMT_BIN _sweep || fail "legacy pending retry sweep failed"
+assert_eq "$(cat "$legacy_pending_dir/state")" terminal "legacy pending terminal without marker ends terminal"
+[ ! -e "$legacy_pending_dir/undelivered" ] || fail "legacy pending left undelivered"
+
 # Large (>4 MiB) paseo ls --json output is not truncated by sh cap.
 python3 - "$MOCK_DIR/agents.json" <<'PY'
 import json, sys

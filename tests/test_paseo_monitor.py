@@ -927,6 +927,64 @@ class DeliveryLifecycleTests(unittest.TestCase):
         PM._cli_poke([backoff_id], self.config)
         self.assertEqual((backoff_dir / "state").read_text().strip(), "terminal")
 
+        # Deadline bound: once past deadline, one forced attempt runs even during backoff;
+        # on failure, state becomes delivery-expired while keeping undelivered for inspection.
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            dl_id, _ = self._register(no_start_report=True, report_to="agent-1")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        dl_dir = self._due(dl_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(dl_dir, self.config)
+        # Put into backoff window (sweep_num 11 would normally skip retry).
+        (dl_dir / "delivery_failures").write_text("10\n")
+        PM.update_spec(dl_dir / "spec", "deadline", "1")
+        calls.write_text("")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(dl_dir, self.config)
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            1,
+        )
+        self.assertEqual((dl_dir / "state").read_text().strip(), "delivery-expired")
+        self.assertTrue((dl_dir / "undelivered").is_file())
+        self.assertIn("DELIVERY-EXPIRED", (dl_dir / "log").read_text())
+        calls.write_text("")
+        PM.pm_sweep_watch(dl_dir, self.config)
+        self.assertEqual(calls.read_text(), "")
+
+        # Pre-upgrade terminal pending report without undelivered_class marker
+        # still stops probing and ends terminal after a successful retry.
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            legacy_id, _ = self._register(no_start_report=True, report_to="agent-1")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        legacy_dir = self._due(legacy_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(legacy_dir, self.config)
+        (legacy_dir / "undelivered_class").unlink()
+        self.assertTrue(PM._has_final_undelivered(legacy_dir))
+        send_mode_file.write_text("ok\n")
+        PM.pm_sweep_watch(legacy_dir, self.config)
+        self.assertEqual((legacy_dir / "state").read_text().strip(), "terminal")
+        self.assertFalse((legacy_dir / "undelivered").exists())
+
     def test_native_paseo_unroutable_ambiguous_and_daemon_failure(self):
         ls_rc_file = Path(self.temp.name) / "ls-rc"
         send_mode_file = Path(self.temp.name) / "send-mode"

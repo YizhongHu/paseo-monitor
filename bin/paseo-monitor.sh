@@ -1322,9 +1322,22 @@ pm_backoff_delay() {
     printf '%s\n' "$((pbd_interval * pbd_multiplier * PM_BACKOFF_SCALE))"
 }
  
+pm_pending_undelivered_class() {
+    [ -f "$1/undelivered" ] || return 1
+    if [ -f "$1/undelivered_class" ]; then
+        cat "$1/undelivered_class" 2>/dev/null || printf ''
+        return 0
+    fi
+    ppuc_class="$(sed -n 's/.* watch=[^ ]* event=[^ ]* class=\([^ ]*\).*/\1/p' "$1/undelivered" 2>/dev/null | head -n 1)"
+    if [ -z "$ppuc_class" ]; then
+        ppuc_class="$(sed -n 's/.*class=\([^ ]*\).*/\1/p' "$1/undelivered" 2>/dev/null | head -n 1)"
+    fi
+    printf '%s\n' "$ppuc_class"
+}
+
 pm_has_final_undelivered() {
-    [ -f "$1/undelivered_class" ] || return 1
-    case "$(cat "$1/undelivered_class" 2>/dev/null || printf '')" in
+    [ -f "$1/undelivered" ] || return 1
+    case "$(pm_pending_undelivered_class "$1" 2>/dev/null || printf '')" in
         terminal|deadline) return 0 ;;
     esac
     return 1
@@ -1363,7 +1376,7 @@ pm_sweep_watch() {
                 pm_valid_uint "$psw_fires" || psw_fires=0
                 pm_atomic_write "$psw_dir/fires" "$((psw_fires + 1))" || :
             fi
-            psw_undeliv_class="$(cat "$psw_dir/undelivered_class" 2>/dev/null || printf '')"
+            psw_undeliv_class="$(pm_pending_undelivered_class "$psw_dir" 2>/dev/null || printf '')"
             rm -f "$psw_dir/undelivered" "$psw_dir/undelivered_at" "$psw_dir/undelivered_count_fire" "$psw_dir/undelivered_class" "$psw_dir/delivery_failures" "$psw_dir/.delivery.unroutable"
             case "$psw_undeliv_class" in
                 deadline) set_state "$psw_dir" expired || : ;;

@@ -1277,13 +1277,31 @@ def _clear_undelivered(directory):
             pass
 
 
+def _pending_undelivered_class(directory):
+    directory = Path(directory)
+    pending = directory / "undelivered"
+    if not pending.is_file():
+        return ""
+    marker = directory / "undelivered_class"
+    if marker.is_file():
+        return marker.read_text(encoding="utf-8", errors="replace").strip()
+    text = pending.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"\bwatch=[^ ]+ event=[^ ]+ class=([^ ]+)", text)
+    if not match:
+        match = re.search(r"\bclass=([^ ]+)", text)
+    return match.group(1) if match else ""
+
+
 def _has_final_undelivered(directory):
-    marker = Path(directory) / "undelivered_class"
-    if not marker.is_file():
+    directory = Path(directory)
+    if not (directory / "undelivered").is_file():
         return False
-    return marker.read_text(encoding="utf-8", errors="replace").strip() in (
-        "terminal", "deadline",
-    )
+    marker = directory / "undelivered_class"
+    if marker.is_file():
+        return marker.read_text(encoding="utf-8", errors="replace").strip() in (
+            "terminal", "deadline",
+        )
+    return _pending_undelivered_class(directory) in ("terminal", "deadline")
 
 
 def report_event(directory, classification, old, new, detail, config=CONFIG,
@@ -1396,10 +1414,12 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         _clear_undelivered(directory)
         set_state(directory, "delivery-expired")
         return False
+    deadline = _uint(spec.get("deadline", ""), 0)
+    past_deadline = bool(deadline and pm_now() >= deadline)
     failures_path = directory / "delivery_failures"
     prior = _uint(failures_path.read_text().strip(), 0) if failures_path.is_file() else 0
     sweep_num = prior + 1
-    if sweeper and sweep_num > 10 and sweep_num % 10 != 0:
+    if sweeper and not past_deadline and sweep_num > 10 and sweep_num % 10 != 0:
         atomic_write(failures_path, str(sweep_num))
         return False
     report = pending.read_text(encoding="utf-8", errors="replace")
@@ -1407,6 +1427,12 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         error = (directory / ".delivery.stderr").read_text(
             encoding="utf-8", errors="replace"
         ) if (directory / ".delivery.stderr").is_file() else ""
+        if past_deadline:
+            set_state(directory, "delivery-expired")
+            log_line(directory, "DELIVERY-EXPIRED",
+                     "past deadline=%s; pending report retained" % deadline,
+                     config=config)
+            return False
         if (directory / ".delivery.unroutable").is_file():
             set_state(directory, "unroutable")
         else:
@@ -1422,10 +1448,7 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         fires_path = directory / "fires"
         fires = _uint(fires_path.read_text().strip(), 0) if fires_path.is_file() else 0
         atomic_write(fires_path, str(fires + 1))
-    class_path = directory / "undelivered_class"
-    classification = class_path.read_text(
-        encoding="utf-8", errors="replace"
-    ).strip() if class_path.is_file() else ""
+    classification = _pending_undelivered_class(directory)
     _clear_undelivered(directory)
     if classification == "deadline":
         set_state(directory, "expired")
@@ -1826,7 +1849,7 @@ def _sweep_watch(directory, config=CONFIG):
     ).strip() if (directory / "state").is_file() else "active"
     now = pm_now()
     retry_failed = False
-    if state != "unroutable" and (directory / "undelivered").is_file():
+    if state not in ("unroutable", "terminal", "expired", "delivery-expired") and (directory / "undelivered").is_file():
         retry_failed = not _retry_undelivered(directory, config, sweeper=True)
         state = (directory / "state").read_text().strip() if (directory / "state").is_file() else state
     if state in ("terminal", "expired", "delivery-expired"):

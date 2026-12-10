@@ -41,7 +41,12 @@ Terminal, health, deadline, cancellation, and exhaustion reports bypass
 opt-in. If the delivery backend refuses the registration report, the
 watch remains active, warns with the backend's stderr, records `undelivered`,
 and retries with backoff until the watch deadline (every sweep for the first 10
-failed sweeps, then every 10th sweep). `unroutable` is reserved for a confirmed
+failed sweeps, then every 10th sweep). Once past the watch deadline in Python
+(`bin/paseo-monitor`), one forced delivery attempt runs on the next sweep; if
+it still fails, `state` becomes `delivery-expired`, `DELIVERY-EXPIRED` is
+logged, and the pending `undelivered` report is kept for inspection (`bin/paseo-monitor.sh`,
+the transition rollback tool, has no `undelivered` expiry and the deadline bound
+is Python-only). `unroutable` is reserved for a confirmed
 absent, ambiguous, or archived recipient (`Agent not found`, `ambiguous agent`,
 `agent is archived`, or legacy queue exit 2 with `no agent matches`). While a
 watch is `undelivered` or `unroutable`, it keeps probing on each sweep and
