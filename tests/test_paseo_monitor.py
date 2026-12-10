@@ -372,6 +372,109 @@ class ProbeKindTests(unittest.TestCase):
             "VANISHED",
         )
 
+    def test_slurm_with_reason_finished_job_ignores_squeue_invalid_job_id(self):
+        self.mock(
+            "ssh",
+            "printf '%s\\n' \"$*\" >> \"$MOCK_CALLS\"\n"
+            "shift 5\n"
+            "sh -c \"$1\"",
+        )
+        self.mock("sacct", "printf 'RUNNING\\n'\nexit 0")
+        self.mock("squeue", "printf 'RUNNING|None\\n'\nexit 0")
+        self.config = replace(self.config, probe_timeout=3)
+        watch_id, observation = self.register({
+            "kind": "slurm", "host": "cannon", "job": "1060388",
+            "with_reason": "1",
+        })
+        self.assertEqual(observation.token, "RUNNING")
+        directory = self.root / "watches" / watch_id
+
+        # Job finishes between sweeps: sacct reports COMPLETED, squeue exits 1.
+        self.mock("sacct", "printf 'COMPLETED\\n'\nexit 0")
+        self.mock(
+            "squeue",
+            "printf 'slurm_load_jobs error: Invalid job id specified\\n' >&2\nexit 1",
+        )
+        self.due(watch_id)
+        PM.pm_sweep_watch(directory, self.config)
+        self.assertEqual((directory / "last").read_text().strip(), "COMPLETED")
+        self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertEqual((directory / "health").read_text().strip(), "0 healthy")
+        log = (directory / "log").read_text()
+        self.assertIn("class=terminal", log)
+        self.assertIn("new=COMPLETED", log)
+        self.assertNotIn("PROBE-FAIL", log)
+        self.assertNotIn("PROBE-STDERR", log)
+
+        # Real squeue outage must still fail as network.
+        self.mock("sacct", "printf 'PENDING\\n'\nexit 0")
+        self.mock("squeue", "printf 'PENDING|Priority\\n'\nexit 0")
+        outage_id, _ = self.register({
+            "kind": "slurm", "host": "cannon", "job": "outage-1",
+            "with_reason": "1",
+        })
+        outage_dir = self.root / "watches" / outage_id
+        self.mock(
+            "squeue",
+            "printf 'slurm_load_jobs error: Unable to contact slurm controller\\n' >&2\nexit 1",
+        )
+        self.due(outage_id)
+        PM.pm_sweep_watch(outage_dir, self.config)
+        self.assertEqual((outage_dir / "health").read_text().strip(), "1 network")
+        outage_log = (outage_dir / "log").read_text()
+        self.assertIn("PROBE-FAIL class=network count=1 rc=1", outage_log)
+        self.assertIn("Unable to contact slurm controller", outage_log)
+
+        # Accounting lag and VANISHED still work when squeue misses with Invalid job id.
+        self.mock("sacct", "exit 0")
+        self.mock(
+            "squeue",
+            "printf 'slurm_load_jobs error: Invalid job id specified\\n' >&2\nexit 1",
+        )
+        lag_id, lag_obs = self.register({
+            "kind": "slurm", "host": "cannon", "job": "lag-miss-1",
+            "with_reason": "1",
+        })
+        self.assertEqual(lag_obs.token, "PENDING")
+        self.assertIn("accounting lag", lag_obs.detail)
+        self.assertTrue(lag_id)
+
+        self.mock("sacct", "printf 'RUNNING\\n'\nexit 0")
+        self.mock("squeue", "printf 'RUNNING|None\\n'\nexit 0")
+        vanish_id, _ = self.register({
+            "kind": "slurm", "host": "cannon", "job": "vanish-miss-1",
+            "with_reason": "1",
+        })
+        vanish_dir = self.root / "watches" / vanish_id
+        self.mock("sacct", "exit 0")
+        self.mock(
+            "squeue",
+            "printf 'slurm_load_jobs error: Invalid job id specified\\n' >&2\nexit 1",
+        )
+        self.due(vanish_id)
+        PM.pm_sweep_watch(vanish_dir, self.config)
+        self.assertEqual((vanish_dir / "last").read_text().strip(), "VANISHED")
+
+        # Real ssh failure (rc 255) must still be classed as network.
+        self.mock("sacct", "printf 'RUNNING\\n'\nexit 0")
+        self.mock("squeue", "printf 'RUNNING|None\\n'\nexit 0")
+        ssh_fail_id, _ = self.register({
+            "kind": "slurm", "host": "cannon", "job": "ssh-fail-1",
+            "with_reason": "1",
+        })
+        ssh_fail_dir = self.root / "watches" / ssh_fail_id
+        self.mock(
+            "ssh",
+            "printf 'ssh: connect to host cannon port 22: Connection timed out\\n' >&2\nexit 255",
+        )
+        self.due(ssh_fail_id)
+        PM.pm_sweep_watch(ssh_fail_dir, self.config)
+        self.assertEqual((ssh_fail_dir / "health").read_text().strip(), "1 network")
+        self.assertIn(
+            "PROBE-FAIL class=network count=1 rc=255",
+            (ssh_fail_dir / "log").read_text(),
+        )
+
     def test_pbs_fallback_is_single_remote_call_and_isolated_from_slurm(self):
         self.remote_mock()
         self.response.write_text(

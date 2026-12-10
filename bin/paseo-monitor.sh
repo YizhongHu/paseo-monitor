@@ -832,7 +832,7 @@ pm_run_registered_probe() {
         slurm)
             if [ "$prp_with_reason" = 1 ]; then
                 prp_job_q="$(pm_remote_shell_quote "$prp_job")"
-                prp_slurm_cmd="sacct -X -j $prp_job_q --parsable2 --noheader --format=State; prp_sacct_rc=\$?; printf '\\nPASEO_MONITOR_SQUEUE\\n'; squeue -h -j $prp_job_q -o '%T|%R'; prp_squeue_rc=\$?; [ \$prp_sacct_rc -eq 0 ] && [ \$prp_squeue_rc -eq 0 ]"
+                prp_slurm_cmd="sacct -X -j $prp_job_q --parsable2 --noheader --format=State; prp_sacct_rc=\$?; printf '\\nPASEO_MONITOR_SQUEUE\\n'; exec 3>&1; prp_squeue_err=\$(squeue -h -j $prp_job_q -o '%T|%R' 2>&1 1>&3 3>&-); prp_squeue_rc=\$?; exec 3>&-; if [ \"\$prp_sacct_rc\" -eq 0 ] && [ \"\$prp_squeue_rc\" -ne 0 ]; then case \"\$prp_squeue_err\" in *\"Invalid job id\"*|*\"invalid job id\"*) prp_squeue_rc=0; prp_squeue_err=\"\" ;; esac; fi; [ -n \"\$prp_squeue_err\" ] && printf '%s\\n' \"\$prp_squeue_err\" >&2; if [ \"\$prp_sacct_rc\" -ne 0 ]; then (exit \"\$prp_sacct_rc\"); else (exit \"\$prp_squeue_rc\"); fi"
                 pm_run_remote_probe "$prp_out" "$prp_err" "$prp_host" "$prp_slurm_cmd"
                 prp_rc=$?
                 [ "$prp_rc" -eq 0 ] || return "$prp_rc"
