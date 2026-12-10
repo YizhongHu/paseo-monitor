@@ -607,12 +607,18 @@ def _json_object(source):
     return value
 
 
+def _is_archived_agent(agent):
+    return bool(
+        agent.get("Archived", agent.get("archived", False))
+        or agent.get("ArchivedAt", agent.get("archivedAt", ""))
+    )
+
+
 def parse_agent_probe_output(source):
     """Map the observable paseo inspect fields to a stable watch token."""
     agent = _json_object(source)
     status = str(agent.get("Status", agent.get("status", "UNKNOWN"))).upper()
-    archived = bool(agent.get("Archived", agent.get("archived", False)))
-    archived = archived or bool(agent.get("ArchivedAt", agent.get("archivedAt", "")))
+    archived = _is_archived_agent(agent)
     permissions = agent.get("PendingPermissions", agent.get("pendingPermissions", []))
     if not isinstance(permissions, list):
         permissions = []
@@ -710,12 +716,18 @@ def pm_pr_merge_probe_output(source):
 def match_agent(data, query):
     data = _json_data(data)
     if isinstance(data, dict):
-        data = data.get("agents", [])
+        if "agents" not in data or not isinstance(data["agents"], list):
+            raise ValueError("agent list JSON must be a list or object with 'agents' list")
+        data = data["agents"]
+    elif not isinstance(data, list):
+        raise ValueError("agent list JSON must be a list or object with 'agents' list")
     matched = {}
-    for agent in data if isinstance(data, list) else []:
-        if not isinstance(agent, dict):
+    for agent in data:
+        if not isinstance(agent, dict) or _is_archived_agent(agent):
             continue
         aid, name = str(agent.get("id", "")), str(agent.get("name", ""))
+        if not aid:
+            continue
         if query and aid.startswith(query):
             matched[aid] = agent
         elif name == query:
@@ -739,7 +751,7 @@ def inspect_agent(data):
     if not isinstance(agent, dict):
         raise ValueError("agent JSON must be an object")
     status = agent.get("Status", agent.get("status", "unknown"))
-    archived = agent.get("Archived", agent.get("archived", False)) or bool(agent.get("ArchivedAt", agent.get("archivedAt", "")))
+    archived = _is_archived_agent(agent)
     permissions = agent.get("PendingPermissions", agent.get("pendingPermissions", []))
     if not isinstance(permissions, list):
         permissions = []
@@ -1064,8 +1076,48 @@ def _delivery_error(directory, text):
         atomic_write(Path(directory) / ".delivery.stderr", _cap(text, STDERR_CAP))
 
 
-def _delivery_is_unroutable(rc, error):
-    return rc == 2 and "no agent matches" in str(error).lower()
+def _delivery_is_unroutable(rc, error, mode="queue"):
+    lowered = str(error).lower()
+    if mode == "paseo":
+        return rc != 0 and any(phrase in lowered for phrase in (
+            "agent not found",
+            "no agent matches",
+            "ambiguous agent",
+            "agent is archived",
+        ))
+    return rc == 2 and "no agent matches" in lowered
+
+
+def _resolve_delivery_target(backend, report_to, config=CONFIG):
+    """Resolve an agent ID, prefix, or name via `paseo ls --json`."""
+    try:
+        result = subprocess.run(
+            [backend, "ls", "--json"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=config.probe_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, 124, "paseo ls --json timed out", False
+    except OSError as exc:
+        return None, 127, str(exc), False
+    if result.returncode != 0:
+        err = _cap(result.stderr or result.stdout, STDERR_CAP).decode("utf-8", "replace")
+        return None, result.returncode, err or "paseo ls --json failed", False
+    try:
+        tag = match_agent(result.stdout, report_to)
+    except (ValueError, TypeError):
+        return None, 1, "paseo ls --json returned invalid JSON", False
+    if tag.startswith("MATCH\t"):
+        _, aid, _ = tag.split("\t", 2)
+        return aid, 0, "", False
+    if tag.startswith("AMBIGUOUS"):
+        return None, 2, 'paseo-monitor: ambiguous agent "%s"' % report_to, True
+    # Fall back to report_to when `paseo ls` returns no match so `paseo send`
+    # remains authoritative for IDs/prefixes not listed and surfaces Agent not found.
+    return report_to, 0, "", False
 
 def _sweeper_warning(config, message, error=""):
     detail = str(message)
@@ -1089,7 +1141,9 @@ def deliver_report(directory, report, config=CONFIG, sweeper=False):
     if not backend:
         return True
     mode = spec.get("deliver_mode", "")
-    if mode == "queue" or backend == "paseo-queue":
+    if not mode and os.path.basename(backend) == "paseo":
+        mode = "paseo"
+    if mode in ("paseo", "queue") or backend == "paseo-queue":
         report_to = spec.get("report_to", "")
         if not report_to:
             error = "delivery backend requires report_to"
@@ -1104,31 +1158,67 @@ def deliver_report(directory, report, config=CONFIG, sweeper=False):
                       (directory.name, backend), file=sys.stderr)
                 print(error, file=sys.stderr)
             return False
-        argv = [backend, "add", report_to]
-    else:
-        argv = [backend]
-    try:
-        process = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            _, stderr = process.communicate(
-                _as_bytes(report), timeout=config.probe_timeout,
-            )
-        except subprocess.TimeoutExpired:
-            process.kill()
-            _, stderr = process.communicate()
-            process.returncode = 124
-        rc = process.returncode
-    except OSError as exc:
-        rc, stderr = 127, _as_bytes(str(exc))
-    error = _cap(stderr, STDERR_CAP).decode("utf-8", "replace")
+        if report_to.startswith("-"):
+            error = "invalid report_to starting with '-'"
+            atomic_write(directory / ".delivery.unroutable", "1")
+            _delivery_error(directory, error)
+            if sweeper:
+                _sweeper_warning(
+                    config, "delivery-unroutable watch=%s backend=%s rc=2" %
+                    (directory.name, backend), error,
+                )
+            else:
+                print("paseo-monitor: WARN delivery-unroutable watch=%s backend=%s rc=2" %
+                      (directory.name, backend), file=sys.stderr)
+                print(error, file=sys.stderr)
+            return False
     unroutable_marker = directory / ".delivery.unroutable"
-    unroutable = (
-        (mode == "queue" or backend == "paseo-queue")
-        and _delivery_is_unroutable(rc, error)
-    )
+    unroutable = False
+    if mode == "paseo":
+        target_id, rc, error, unroutable = _resolve_delivery_target(
+            backend, report_to, config=config,
+        )
+        if target_id is not None and target_id.startswith("-"):
+            target_id, rc, error, unroutable = None, 2, "invalid report_to starting with '-'", True
+        if target_id is not None:
+            argv = [backend, "send", "--behavior", "queue", "--no-wait", target_id, _report_value(report)]
+            try:
+                completed = subprocess.run(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=config.probe_timeout,
+                    check=False,
+                )
+                rc = completed.returncode
+                stderr = completed.stderr or completed.stdout
+            except subprocess.TimeoutExpired as exc:
+                rc, stderr = 124, exc.stderr or exc.output or b"paseo send timed out"
+            except OSError as exc:
+                rc, stderr = 127, _as_bytes(str(exc))
+            error = _cap(stderr, STDERR_CAP).decode("utf-8", "replace")
+            unroutable = _delivery_is_unroutable(rc, error, mode="paseo")
+    else:
+        argv = [backend, "add", report_to] if (mode == "queue" or backend == "paseo-queue") else [backend]
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                _, stderr = process.communicate(
+                    _as_bytes(report), timeout=config.probe_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _, stderr = process.communicate()
+                process.returncode = 124
+            rc = process.returncode
+        except OSError as exc:
+            rc, stderr = 127, _as_bytes(str(exc))
+        error = _cap(stderr, STDERR_CAP).decode("utf-8", "replace")
+        unroutable = (
+            (mode == "queue" or backend == "paseo-queue")
+            and _delivery_is_unroutable(rc, error, mode="queue")
+        )
     if unroutable:
         atomic_write(unroutable_marker, "1")
     else:
@@ -1160,27 +1250,63 @@ def deliver_report(directory, report, config=CONFIG, sweeper=False):
     return True
 
 
-def _mark_undelivered(directory, report, count_fire, state="delivery-failed"):
+def _mark_undelivered(directory, report, count_fire, state="delivery-failed",
+                      classification=""):
     directory = Path(directory)
     atomic_write(directory / "undelivered", report)
     if not (directory / "undelivered_at").is_file():
         atomic_write(directory / "undelivered_at", str(pm_now()))
     atomic_write(directory / "undelivered_count_fire", "1" if count_fire else "0")
+    if classification:
+        atomic_write(directory / "undelivered_class", classification)
+    else:
+        try:
+            (directory / "undelivered_class").unlink()
+        except FileNotFoundError:
+            pass
     set_state(directory, state)
 
 
 def _clear_undelivered(directory):
     directory = Path(directory)
-    for name in ("undelivered", "undelivered_at", "undelivered_count_fire"):
+    for name in ("undelivered", "undelivered_at", "undelivered_count_fire",
+                 "undelivered_class", "delivery_failures", ".delivery.unroutable"):
         try:
             (directory / name).unlink()
         except FileNotFoundError:
             pass
 
 
+def _pending_undelivered_class(directory):
+    directory = Path(directory)
+    pending = directory / "undelivered"
+    if not pending.is_file():
+        return ""
+    marker = directory / "undelivered_class"
+    if marker.is_file():
+        return marker.read_text(encoding="utf-8", errors="replace").strip()
+    text = pending.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"\bwatch=[^ ]+ event=[^ ]+ class=([^ ]+)", text)
+    if not match:
+        match = re.search(r"\bclass=([^ ]+)", text)
+    return match.group(1) if match else ""
+
+
+def _has_final_undelivered(directory):
+    directory = Path(directory)
+    if not (directory / "undelivered").is_file():
+        return False
+    marker = directory / "undelivered_class"
+    if marker.is_file():
+        return marker.read_text(encoding="utf-8", errors="replace").strip() in (
+            "terminal", "deadline",
+        )
+    return _pending_undelivered_class(directory) in ("terminal", "deadline")
+
+
 def report_event(directory, classification, old, new, detail, config=CONFIG,
                  exempt=False, count_fire=True, observed_epoch=None,
-                 sweeper=False):
+                 sweeper=False, defer_delivery=False):
     """Record and attempt one bounded, front-loaded report envelope."""
     directory = Path(directory)
     spec = read_spec(directory / "spec")
@@ -1238,6 +1364,19 @@ def report_event(directory, classification, old, new, detail, config=CONFIG,
     )
     report = _cap_envelope(report)
     log_line(directory, "REPORT", event_id, report, config=config)
+    current_state = (directory / "state").read_text(
+        encoding="utf-8"
+    ).strip() if (directory / "state").is_file() else "active"
+    if spec.get("deliver") and (current_state == "unroutable" or defer_delivery):
+        parked_state = "unroutable" if current_state == "unroutable" else "delivery-failed"
+        log_line(directory, "DELIVERY-PARKED",
+                 "delivery deferred (state=%s); recorded latest report in undelivered" % parked_state,
+                 config=config)
+        _mark_undelivered(
+            directory, report, count_fire, state=parked_state,
+            classification=classification,
+        )
+        return False
     if deliver_report(directory, report, config, sweeper=sweeper):
         if count_fire:
             atomic_write(fires_path, str(fires + 1))
@@ -1251,6 +1390,7 @@ def report_event(directory, classification, old, new, detail, config=CONFIG,
         directory, report, count_fire,
         state="unroutable" if (directory / ".delivery.unroutable").is_file()
         else "delivery-failed",
+        classification=classification,
     )
     return False
 
@@ -1274,11 +1414,30 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         _clear_undelivered(directory)
         set_state(directory, "delivery-expired")
         return False
+    deadline = _uint(spec.get("deadline", ""), 0)
+    past_deadline = bool(deadline and pm_now() >= deadline)
+    failures_path = directory / "delivery_failures"
+    prior = _uint(failures_path.read_text().strip(), 0) if failures_path.is_file() else 0
+    sweep_num = prior + 1
+    if sweeper and not past_deadline and sweep_num > 10 and sweep_num % 10 != 0:
+        atomic_write(failures_path, str(sweep_num))
+        return False
     report = pending.read_text(encoding="utf-8", errors="replace")
     if not deliver_report(directory, report, config, sweeper=sweeper):
         error = (directory / ".delivery.stderr").read_text(
             encoding="utf-8", errors="replace"
         ) if (directory / ".delivery.stderr").is_file() else ""
+        if past_deadline:
+            set_state(directory, "delivery-expired")
+            log_line(directory, "DELIVERY-EXPIRED",
+                     "past deadline=%s; pending report retained" % deadline,
+                     config=config)
+            return False
+        if (directory / ".delivery.unroutable").is_file():
+            set_state(directory, "unroutable")
+        else:
+            atomic_write(failures_path, str(sweep_num))
+            set_state(directory, "delivery-failed")
         log_line(directory, "DELIVERY-RETRY-FAILED", error, config=config)
         return False
     count_fire = True
@@ -1289,9 +1448,8 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         fires_path = directory / "fires"
         fires = _uint(fires_path.read_text().strip(), 0) if fires_path.is_file() else 0
         atomic_write(fires_path, str(fires + 1))
+    classification = _pending_undelivered_class(directory)
     _clear_undelivered(directory)
-    match = re.search(r"\bclass=([^ ]+)", report)
-    classification = match.group(1) if match else ""
     if classification == "deadline":
         set_state(directory, "expired")
     elif classification == "terminal":
@@ -1410,6 +1568,29 @@ def prepare_registration(values, now=None):
     }
     for key, default in defaults.items():
         spec.setdefault(key, default)
+    if str(spec.get("report_to") or "").startswith("-"):
+        raise ValueError("--report-to must not start with '-'")
+    deliver_val = str(spec.get("deliver") or "")
+    if deliver_val == "paseo-queue":
+        deliver_val = "paseo"
+        spec["deliver"] = "paseo"
+        spec["deliver_mode"] = "paseo"
+        if not spec.get("report_to"):
+            raise ValueError("--deliver paseo-queue requires --report-to or PASEO_AGENT_ID")
+    elif deliver_val == "none":
+        spec["deliver"] = ""
+        spec["deliver_mode"] = ""
+    elif not deliver_val:
+        if spec.get("report_to"):
+            spec["deliver"] = "paseo"
+            spec["deliver_mode"] = "paseo"
+        else:
+            spec["deliver"] = ""
+            spec["deliver_mode"] = ""
+    elif deliver_val == "paseo" or os.path.basename(deliver_val) == "paseo":
+        spec["deliver_mode"] = "paseo"
+        if not spec.get("report_to"):
+            raise ValueError("--deliver paseo requires --report-to or PASEO_AGENT_ID")
     if not spec.get("python"):
         spec["python"] = os.path.abspath(sys.executable)
     spec["registered"] = str(now)
@@ -1444,12 +1625,18 @@ def register_watch(values, config=CONFIG, now=None, watch_id=None):
                 raise ValueError("required helper not found: python3") from exc
         if spec.get("deliver"):
             requested = str(spec["deliver"])
-            if requested == "paseo-queue":
-                spec["deliver_mode"] = "queue"
+            if requested == "paseo" or os.path.basename(requested) == "paseo":
+                spec["deliver_mode"] = "paseo"
             try:
                 spec["deliver"] = resolve_binary(requested)
             except FileNotFoundError as exc:
                 raise ValueError("required helper not found: %s" % requested) from exc
+        if str(values.get("deliver") or "") == "paseo-queue":
+            print(
+                "paseo-monitor: WARN --deliver paseo-queue is deprecated; "
+                "native Paseo queue delivery is now the default when --report-to is set",
+                file=sys.stderr,
+            )
         context = spec.get("context", "")
         spec.pop("context", None)
         spec.pop("state", None)
@@ -1518,14 +1705,19 @@ def register_watch(values, config=CONFIG, now=None, watch_id=None):
                     directory, "terminal", "(none)", observation.token,
                     observation.detail, config=config, observed_epoch=now,
                 )
-                set_state(directory, "terminal" if delivered else "active")
+                if delivered:
+                    set_state(directory, "terminal")
+                elif (directory / ".delivery.unroutable").is_file():
+                    set_state(directory, "unroutable")
+                else:
+                    set_state(directory, "active")
             elif _truthy(spec.get("start_report", True)):
                 report_event(
                     directory, "started", "(none)", observation.token,
                     observation.detail, config=config, exempt=True,
                     count_fire=False, observed_epoch=now,
                 )
-                if (directory / "undelivered").is_file():
+                if (directory / "undelivered").is_file() and not (directory / ".delivery.unroutable").is_file():
                     set_state(directory, "active")
         return watch_id, observation
     except Exception:
@@ -1633,12 +1825,13 @@ def _report_requested(spec, classification, token, old):
 
 
 def _report_transition(directory, spec, classification, old, observation, config,
-                       sweeper=False):
+                       sweeper=False, defer_delivery=False):
     if not _report_requested(spec, classification, observation.token, old):
         return False
     delivered = report_event(
         directory, classification, old, observation.token, observation.detail,
         config=config, observed_epoch=pm_now(), sweeper=sweeper,
+        defer_delivery=defer_delivery,
     )
     if delivered:
         _announce_exhaustion(directory, config, sweeper=sweeper)
@@ -1655,13 +1848,13 @@ def _sweep_watch(directory, config=CONFIG):
         encoding="utf-8"
     ).strip() if (directory / "state").is_file() else "active"
     now = pm_now()
-    if state == "unroutable":
-        return False
-    if (directory / "undelivered").is_file():
-        if not _retry_undelivered(directory, config, sweeper=True):
-            return True
+    retry_failed = False
+    if state not in ("unroutable", "terminal", "expired", "delivery-expired") and (directory / "undelivered").is_file():
+        retry_failed = not _retry_undelivered(directory, config, sweeper=True)
         state = (directory / "state").read_text().strip() if (directory / "state").is_file() else state
     if state in ("terminal", "expired", "delivery-expired"):
+        return False
+    if _has_final_undelivered(directory):
         return False
     deadline = _uint(spec.get("deadline", ""), 0)
     if deadline and now >= deadline:
@@ -1673,6 +1866,7 @@ def _sweep_watch(directory, config=CONFIG):
         delivered = report_event(
             directory, "deadline", old, "DEADLINE", detail,
             config=config, observed_epoch=now, sweeper=True,
+            defer_delivery=retry_failed,
         )
         if delivered:
             set_state(directory, "expired")
@@ -1718,6 +1912,7 @@ def _sweep_watch(directory, config=CONFIG):
                     "UNOBSERVABLE",
                     "class=%s count=%s rc=%s" % (classification, count, rc),
                     config=config, observed_epoch=now, sweeper=True,
+                    defer_delivery=retry_failed,
                 )
                 if (directory / "undelivered").is_file():
                     set_state(directory, "parked")
@@ -1732,6 +1927,7 @@ def _sweep_watch(directory, config=CONFIG):
                     "UNOBSERVABLE",
                     "class=network count=%s rc=%s" % (count, rc),
                     config=config, observed_epoch=now, sweeper=True,
+                    defer_delivery=retry_failed,
                 )
             delay = _uint(spec.get("interval", "60"), 60) * min(count + 1, 8) * config.backoff_scale
             atomic_write(directory / "nextDue", now + delay)
@@ -1743,7 +1939,7 @@ def _sweep_watch(directory, config=CONFIG):
             report_event(
                 directory, "health", old, "UNOBSERVABLE",
                 "class=protocol count=1 rc=0", config=config, observed_epoch=now,
-                sweeper=True,
+                sweeper=True, defer_delivery=retry_failed,
             )
             log_line(directory, "PROBE-FAIL", "class=protocol", "rc=0",
                      "empty-output", "detail=%s" % exc, config=config)
@@ -1768,7 +1964,7 @@ def _sweep_watch(directory, config=CONFIG):
                      config=config)
             delivered = _report_transition(
                 directory, spec, classification, old, observation, config,
-                sweeper=True,
+                sweeper=True, defer_delivery=retry_failed,
             )
             if classification == "terminal" and delivered:
                 set_state(directory, "terminal")
@@ -1951,10 +2147,8 @@ Subcommands:
       [--report-to <agent>] [--interval <s>] --deadline <when> \\
       [--terminal TOK,TOK] [--report-on TOK,TOK] [--report-transitions] \\
       [--with-reason] [--dwell <n-sweeps>] [--label k=v ...] \\
-      [--provider <provider>] [--interval <s>] --deadline <when> \\
-      [--prohibit <text>] [--failsafe] [--max-fires <n>] \\
-      [--max-runs <n>] [--expires-in <duration>] [--no-start-report] \\
-      [--deliver paseo-queue|<command>]
+      [--prohibit <text>] [--max-fires <n>] [--no-start-report] \\
+      [--deliver paseo|none|<command>]
   watch --script <file> --reason "<why no kind fits>" \\
       --terminal TOK,TOK [same common options as --kind]
       Register a snapshotted custom probe.
@@ -1974,8 +2168,6 @@ Subcommands:
       --all-agents lists every watch and owner before global removal.
   # rm reports owed active cancellations; reap remains silent.
   # --max-fires reports one exhausted event at the cap and keeps observing.
-  # --failsafe example: watch ... --failsafe --expires-in 5m --max-runs 1
-  # It schedules one bounded status/log check; it does not replace the probe.
   reap
       Drop watches and graveyard entries expired beyond the retention period.
   _sweep
@@ -2039,10 +2231,9 @@ def _cli_args(values):
     }
     takes = {
         "--kind": "kind", "--script": "script", "--reason": "reason",
-        "--report-to": "report_to", "--provider": "provider",
+        "--report-to": "report_to",
         "--interval": "interval", "--deadline": "deadline", "--terminal": "terminal",
         "--report-on": "report_on", "--dwell": "dwell", "--context": "context",
-        "--max-runs": "max_runs", "--expires-in": "expires_in",
         "--prohibit": "prohibit", "--max-fires": "max_fires", "--deliver": "deliver",
         "--host": "host", "--job": "job", "--task": "task", "--agent": "agent",
         "--path": "path", "--remote": "remote", "--ref": "ref", "--repo": "repo",
@@ -2050,10 +2241,10 @@ def _cli_args(values):
     }
     missing = {
         "--kind": "a value", "--script": "a value", "--reason": "a value",
-        "--report-to": "a value", "--provider": "a value", "--interval": "a value",
+        "--report-to": "a value", "--interval": "a value",
         "--deadline": "is required", "--terminal": "a value", "--report-on": "a value",
-        "--dwell": "a value", "--context": "a value", "--max-runs": "a value",
-        "--expires-in": "a duration", "--prohibit": "a value", "--max-fires": "a value",
+        "--dwell": "a value", "--context": "a value",
+        "--prohibit": "a value", "--max-fires": "a value",
         "--deliver": "a command", "--host": "a value", "--job": "a value",
         "--task": "a value", "--agent": "a value", "--path": "a value",
         "--remote": "a value", "--ref": "a value", "--repo": "a value", "--pr": "a value",
@@ -2068,9 +2259,9 @@ def _cli_args(values):
         elif option == "--no-start-report":
             parsed["start_report"] = "0"
             index += 1
-        elif option == "--failsafe":
-            parsed["failsafe"] = "1"
-            index += 1
+        elif option in ("--failsafe", "--provider", "--max-runs", "--expires-in"):
+            raise ValueError("%s was removed: paseo-monitor no longer creates failsafe "
+                             "schedules; the caller owns any liveness backstop" % option)
         elif option == "--label":
             if index + 1 >= len(values):
                 raise ValueError("--label needs k=v")
@@ -2106,35 +2297,6 @@ def _cli_args(values):
     return parsed
 
 
-def _discover_provider(config):
-    try:
-        paseo = resolve_binary("paseo")
-    except FileNotFoundError:
-        return ""
-    inspect_id = os.environ.get("PASEO_AGENT_ID", "")
-    if inspect_id:
-        result = run_probe((paseo, "inspect", inspect_id, "--json"), config=config)
-        if result.returncode == 0:
-            try:
-                value = json.loads(result.stdout.decode("utf-8", "replace"))
-                provider = value.get("Provider", value.get("provider", "")) if isinstance(value, dict) else ""
-                if provider:
-                    return str(provider)
-            except (ValueError, TypeError):
-                pass
-    result = run_probe((paseo, "provider", "ls", "--json"), config=config)
-    if result.returncode == 0:
-        try:
-            value = json.loads(result.stdout.decode("utf-8", "replace"))
-            if isinstance(value, list):
-                for row in value:
-                    if isinstance(row, dict) and str(row.get("status", "")).lower() == "available" and str(row.get("enabled", "")).lower() == "enabled":
-                        return str(row.get("provider", ""))
-        except (ValueError, TypeError):
-            pass
-    return ""
-
-
 def _self_heal_trigger():
     """Reinstall a missing/stale launchd agent before returning to the caller."""
     plist = Path.home() / "Library" / "LaunchAgents" / "com.paseo-monitor.sweep.plist"
@@ -2160,34 +2322,6 @@ def _self_heal_trigger():
                        check=False)
 
 
-def _failsafe(config, directory, provider, expires, max_runs, prompt):
-    if not provider:
-        return ""
-    spec = read_spec(directory / "spec")
-    try:
-        paseo = spec.get("paseo_bin") or resolve_binary("paseo")
-    except FileNotFoundError:
-        return ""
-    result = run_probe(
-        (paseo, "schedule", "create", prompt, "--every", expires,
-         "--max-runs", max_runs, "--expires-in", expires,
-         "--provider", provider, "--json"), config=config,
-    )
-    if result.returncode:
-        return ""
-    try:
-        data = json.loads(result.stdout.decode("utf-8", "replace"))
-        schedule_id = data.get("id", data.get("scheduleId", data.get("schedule_id", ""))) if isinstance(data, dict) else ""
-    except (ValueError, TypeError):
-        schedule_id = ""
-    if schedule_id:
-        atomic_write(directory / "failsafe", schedule_id)
-        log_line(directory, "FAILSAFE-CREATED", "schedule=%s every=%s max-runs=%s expires-in=%s" %
-                 (schedule_id, expires, max_runs, expires), config=config)
-        return str(schedule_id)
-    return ""
-
-
 def _cli_watch(args, config):
     try:
         values = _cli_args(args)
@@ -2210,8 +2344,6 @@ def _cli_watch(args, config):
             return _cli_error("--reason is mandatory with --script")
         if values["script"] and "--terminal" not in args:
             return _cli_error("--terminal is mandatory with --script")
-        if values["expires_in"] and values["failsafe"] != "1":
-            return _cli_error("--expires-in requires --failsafe")
         if values["report_on"] and ":" in values["report_on"]:
             values["with_reason"] = "1"
         watch_id, observation = register_watch(values, config=config)
@@ -2229,25 +2361,8 @@ def _cli_watch(args, config):
         return 1
     _self_heal_trigger()
     print("watch %s registered: token=%s" % (watch_id, observation.token))
-    if values.get("failsafe") == "1":
-        provider = values.get("provider") or _discover_provider(config)
-        if provider:
-            update_spec(config.home / "watches" / watch_id / "spec", "provider", provider)
-        expires = values.get("expires_in") or "%ss" % max(
-            0, _uint(values.get("deadline"), pm_now()) - _uint(values.get("registered"), pm_now())
-        )
-        prompt = "paseo-monitor status %s before anything else; then inspect paseo-monitor log %s. PROHIBITIONS: %s" % (
-            watch_id, watch_id, _report_value(values.get("prohibit")) or "(none)"
-        )
-        directory = config.home / "watches" / watch_id
-        schedule = _failsafe(config, directory, provider, expires, values.get("max_runs", "1"), prompt)
-        if schedule:
-            print("failsafe schedule=%s" % schedule)
-        else:
-            print("paseo-monitor: WARN failsafe schedule not created (SCHEDULE_CREATE_FAILED); caller owns the liveness backstop", file=sys.stderr)
-            print("paseo schedule create %s --every %s --max-runs 1 --expires-in %s --provider %s --json" %
-                  (_shell_quote(prompt), expires, expires, provider or "<provider>"))
-    if values.get("deliver"):
+    persisted_spec = read_spec(config.home / "watches" / watch_id / "spec")
+    if persisted_spec.get("deliver"):
         print("delivery is best-effort; caller owns the liveness backstop")
     else:
         print("delivery=none-configured; reports recorded locally only")
@@ -2382,6 +2497,11 @@ def _cli_poke(args, config):
     if not (directory / "spec").is_file() or _is_graveyard(directory):
         return _cli_error("watch not found: %s" % watch_id, 1)
     state = (directory / "state").read_text().strip() if (directory / "state").is_file() else "active"
+    for marker in ("delivery_failures", ".delivery.unroutable"):
+        try:
+            (directory / marker).unlink()
+        except FileNotFoundError:
+            pass
     if state in ("parked", "unroutable"):
         set_state(directory, "active")
         log_line(directory, "POKE", "resumed %s watch" % state, config=config)

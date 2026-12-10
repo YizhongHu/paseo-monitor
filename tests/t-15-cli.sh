@@ -16,7 +16,7 @@ assert_grep "$SANDBOX/kinds" 'example: paseo-monitor watch --kind file-exists --
 printf '%s\n' "$help" > "$SANDBOX/help"
 assert_grep "$SANDBOX/help" '--deadline <when>' "help marks deadline required"
 assert_grep "$SANDBOX/help" 'status \[--mine|<id>\]' "help documents ownership filter"
-assert_grep "$SANDBOX/help" '--failsafe example: watch \.\.\. --failsafe --expires-in 5m --max-runs 1' "help explains bounded failsafe"
+if grep -Eq -- '--failsafe|--provider|--max-runs|--expires-in' "$SANDBOX/help"; then fail "help still documents removed failsafe options"; fi
 assert_grep "$SANDBOX/help" 'example: paseo-monitor watch --kind file-exists --path /scratch/run/receipt --deadline +3600' "help receipt invocation"
 script_help="$(printf '%s\n' "$help" | sed -n '/^  watch --script/,/^      Register/p')"
 assert_grep "$SANDBOX/help" '--terminal TOK,TOK \[same common options as --kind\]' "script terminal synopsis"
@@ -50,7 +50,15 @@ assert_grep "$SANDBOX/bad-deadline.err" 'deadline must be epoch seconds' "malfor
 if grep -q -- '--deadline is required' "$SANDBOX/bad-deadline.err"; then
     fail "malformed deadline used missing-value error"
 fi
-watch_out="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'artifact completion has no bundled kind' --terminal DONE --deadline +300)" || fail "script registration failed"
+# With PASEO_AGENT_ID set, registration defaults to native Paseo delivery.
+default_agent_out="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'default agent delivery' --terminal DONE --deadline +300)" || fail "default agent registration failed"
+default_agent_id=$(printf '%s\n' "$default_agent_out" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+printf '%s\n' "$default_agent_out" > "$SANDBOX/default-agent.out"
+assert_grep "$SANDBOX/default-agent.out" 'delivery is best-effort' "PASEO_AGENT_ID enables default delivery"
+assert_eq "$(sed -n 's/^deliver_mode=//p' "$PM_HOME/watches/$default_agent_id/spec")" paseo "default agent deliver_mode"
+assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait cli-test' "default agent terminal delivery"
+
+watch_out="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'artifact completion has no bundled kind' --terminal DONE --deliver none --deadline +300)" || fail "script registration failed"
 watch_id=$(printf '%s\n' "$watch_out" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
 [ -n "$watch_id" ] || fail "watch id missing"
 watch_dir="$PM_HOME/watches/$watch_id"

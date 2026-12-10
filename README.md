@@ -15,10 +15,17 @@ and interpreter resolver remain POSIX `sh` transition tooling.
 ## CLI
 
 The CLI observes and records without requiring a delivery backend.
-With no backend, registration and `status` explicitly say `delivery=none-configured`; reports remain available in the local watch log only.
-Optional delivery uses one direct-argv backend: `--deliver paseo-queue` pipes
-the report to `paseo-queue add <report-to>`, while `--deliver <command>` pipes
-it to an arbitrary executable. Terminal transitions are reported by default;
+When `--report-to` is set (explicitly or via `$PASEO_AGENT_ID`), delivery
+defaults to Paseo's native queue via `paseo send --behavior queue --no-wait`.
+Agent IDs, ID prefixes, and unique live agent names in `--report-to` resolve
+via `paseo ls --json` at delivery time (skipping archived agents; values
+starting with `-` are rejected). Pass `--deliver none` (or `--report-to ""`)
+to record locally without delivery; with no backend, registration and `status`
+explicitly say `delivery=none-configured` and reports remain in the local watch
+log only. `--deliver <command>` pipes reports to an arbitrary executable; the
+deprecated `--deliver paseo-queue` flag warns and aliases to native `paseo`
+delivery, while existing pre-upgrade specs on disk with `deliver_mode=queue`
+retain the legacy `paseo-queue` runtime path. Terminal transitions are reported by default;
 `--report-transitions` opts into intermediate changes, and `--report-on`
 narrows them to selected tokens. At registration, once the synchronous probe
 succeeds, it emits a `class=started` report by default for a non-terminal first
@@ -31,12 +38,24 @@ start, so only the terminal report is emitted. `started` is exempt from
 
 Terminal, health, deadline, cancellation, and exhaustion reports bypass
 `--report-on` and `--report-transitions`; intermediate transitions remain
-opt-in. A clean `started` delivery does not clear `--failsafe`; only terminal
-delivery does. If the delivery backend refuses the registration report, the
+opt-in. If the delivery backend refuses the registration report, the
 watch remains active, warns with the backend's stderr, records `undelivered`,
-and retries on the next sweep. A queue delivery that returns exit 2 with
-`no agent matches` is instead marked `unroutable`: sweeping stops until the
-recipient is fixed and `poke <id>` explicitly retries the preserved report.
+and retries with backoff until the watch deadline (every sweep for the first 10
+failed sweeps, then every 10th sweep). Once past the watch deadline in Python
+(`bin/paseo-monitor`), one forced delivery attempt runs on the next sweep; if
+it still fails, `state` becomes `delivery-expired`, `DELIVERY-EXPIRED` is
+logged, and the pending `undelivered` report is kept for inspection (`bin/paseo-monitor.sh`,
+the transition rollback tool, has no `undelivered` expiry and the deadline bound
+is Python-only). `unroutable` is reserved for a confirmed
+absent, ambiguous, or archived recipient (`Agent not found`, `ambiguous agent`,
+`agent is archived`, or legacy queue exit 2 with `no agent matches`). While a
+watch is `undelivered` or `unroutable`, it keeps probing on each sweep and
+recording state changes locally; only the latest pending report is kept (so
+intermediate transitions may be dropped while the terminal report is kept), and
+when `unroutable`, delivery stays parked until the recipient is fixed and
+`poke <id>` re-sends the latest pending report. Delivery is at-least-once: a
+`paseo send` that times out after Paseo has already queued the message can
+deliver twice.
 
 `rm <id>` or `rm --all` reports `class=watch-removed` for every nonterminal,
 nonexpired, nonparked watch, even when it has already delivered intermediate
@@ -83,8 +102,7 @@ paseo-monitor _sweep
 `--deadline <when>` is required for every watch; malformed deadline values are rejected separately.
 
 Common watch options include `--report-transitions`, `--report-on TOK,TOK`,
-`--label k=v`, `--prohibit TEXT`, `--failsafe`, `--provider PROVIDER[/MODEL]`,
-`--max-fires N`, `--max-runs N`, `--expires-in DURATION`, and
+`--label k=v`, `--prohibit TEXT`, `--max-fires N`, and
 `--no-start-report`. `--with-reason` is the Slurm reason-detail switch;
 reason tokens in `--report-on` derive it automatically. Slurm and PBS have
 120-second floors; their defaults are 600 seconds terminal-only and 300
@@ -121,23 +139,9 @@ Job-id-keyed watches cannot observe a target that never entered the queue.
 `status` still lists all live watches. Without `PASEO_AGENT_ID`, `--mine`
 fails rather than guessing an owner.
 
-`--failsafe` creates a bounded one-shot Paseo schedule in the daemon. For
-example, `paseo-monitor watch --kind slurm --host cannon --job 24211558
---deadline +3600 --failsafe --expires-in 5m --max-runs 1` schedules one
-bounded follow-up that tells a fresh agent to inspect `status` and `log`.
-It is only a liveness backstop: it does not replace the observation probe,
-guarantee delivery, or reconstruct state or routing from its pointer. Its
-pointer-only prompt contains the watch id, the `status`/`log` procedure, and
-the opaque prohibition text, never routing or state. A clean `started` report
-leaves the schedule in place; a clean terminal report removes it. Use
-`--max-runs` and `--expires-in` for explicit bounds; without them, one run
-expires at the watch deadline. If schedule creation fails, registration warns,
-still prints the watch id, exits 0, and prints a `paseo schedule create`
-fallback. The emitted fallback currently omits `--provider`; if the installed
-Paseo CLI requires one, add an available provider before running it. The
-optional Layer 4 backstop must never take down Layer 1 observation.
-`--provider PROVIDER[/MODEL]` selects the schedule provider; without it, the
-caller's provider is used, then the first available and enabled provider.
+The tool never creates Paseo schedules or spawns agents. The former
+`--failsafe`, `--provider`, `--max-runs`, and `--expires-in` options are
+removed and rejected with exit 2; the caller owns any liveness backstop.
 
 At registration the tool attempts to harvest the caller's `role`, `job`,
 `item`, and `lane` labels from `paseo inspect "$PASEO_AGENT_ID" --json` when
@@ -244,6 +248,6 @@ are covered by:
 python3 -m unittest discover -s tests -p 'test_paseo_monitor.py'
 ```
 
-Each test creates a fresh temporary sandbox and places mock `paseo`,
-`paseo-queue`, and `ssh` commands first on `PATH`. Tests never use a real
+Each test creates a fresh temporary sandbox and places mock `paseo`
+and `ssh` commands first on `PATH`. Tests never use a real
 cluster, daemon, or user monitor state.

@@ -716,6 +716,400 @@ class DeliveryLifecycleTests(unittest.TestCase):
         self.assertEqual((directory / "state").read_text().strip(), "terminal")
         self.assertFalse((directory / "undelivered").exists())
 
+    def test_native_paseo_delivery_default_and_name_resolution(self):
+        calls = Path(self.temp.name) / "paseo-calls"
+        paseo = self._script(
+            "paseo",
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "case \"$1\" in\n"
+            "  ls) printf '[null,42,{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"alpha\",\"archivedAt\":null},"
+            "{\"id\":\"11111111-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"name\":\"alpha\",\"archived\":true,\"archivedAt\":\"2026-08-27T00:00:00Z\"}]\\n' ;;\n"
+            "  send) exit 0 ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac" % calls,
+        )
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            watch_id, _ = self._register(no_start_report=True, report_to="alpha")
+            prefix_id, _ = self._register(no_start_report=True, report_to="11111111")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        directory = self._due(watch_id)
+        prefix_dir = self._due(prefix_id)
+        spec = PM.read_spec(directory / "spec")
+        self.assertEqual(spec.get("deliver"), str(paseo))
+        self.assertEqual(spec.get("deliver_mode"), "paseo")
+        self.mode.write_text("DONE\n")
+        PM.pm_sweep_watch(directory, self.config)
+        PM.pm_sweep_watch(prefix_dir, self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertEqual((prefix_dir / "state").read_text().strip(), "terminal")
+        recorded = calls.read_text().splitlines()
+        self.assertIn("ls --json", recorded)
+        send_lines = [line for line in recorded if line.startswith("send ")]
+        self.assertEqual(len(send_lines), 2)
+        for line in send_lines:
+            self.assertTrue(
+                line.startswith(
+                    "send --behavior queue --no-wait 11111111-1111-1111-1111-111111111111 MONITOR REPORT"
+                ),
+                line,
+            )
+
+    def test_bad_paseo_ls_output_and_flag_injection(self):
+        calls = Path(self.temp.name) / "badls-calls"
+        ls_body_file = Path(self.temp.name) / "ls-body"
+        ls_body_file.write_text("{malformed\n")
+        self._script(
+            "paseo",
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "case \"$1\" in\n"
+            "  ls) cat '%s' ;;\n"
+            "  send) exit 0 ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac" % (calls, ls_body_file),
+        )
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            with self.assertRaises(ValueError):
+                self._register(no_start_report=True, report_to="--json")
+            watch_id, _ = self._register(no_start_report=True, report_to="alpha")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        directory = self._due(watch_id)
+        self.mode.write_text("DONE\n")
+        for bad_payload in ("{malformed\n", "{}\n", "123\n", "\"string\"\n"):
+            ls_body_file.write_text(bad_payload)
+            with contextlib.redirect_stderr(io.StringIO()):
+                PM.pm_sweep_watch(directory, self.config)
+            self.assertEqual((directory / "state").read_text().strip(), "delivery-failed")
+            self.assertTrue((directory / "undelivered").is_file())
+        self.assertFalse(any(line.startswith("send ") for line in calls.read_text().splitlines()))
+
+        ls_body_file.write_text('{"agents":[{"id":"11111111-1111-1111-1111-111111111111","name":"alpha"}]}\n')
+        PM.pm_sweep_watch(directory, self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertFalse((directory / "undelivered").exists())
+
+    def test_terminal_reached_while_unroutable_and_bounded_retries(self):
+        calls = Path(self.temp.name) / "unroutable-probe-calls"
+        send_mode_file = Path(self.temp.name) / "send-mode"
+        send_mode_file.write_text("unroutable\n")
+        self._script(
+            "paseo",
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "case \"$1\" in\n"
+            "  ls) printf '[]\\n' ;;\n"
+            "  send)\n"
+            "    mode=$(cat '%s')\n"
+            "    if [ \"$mode\" = unroutable ]; then\n"
+            "      printf 'Error: Failed to send message: Agent not found: %%s\\n' \"$6\" >&2; exit 1;\n"
+            "    elif [ \"$mode\" = fail ]; then\n"
+            "      printf 'unclassified send error\\n' >&2; exit 1;\n"
+            "    fi\n"
+            "    exit 0 ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac" % (calls, send_mode_file),
+        )
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                watch_id, _ = self._register(
+                    report_to="gone", labels="note=class=terminal",
+                )
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        directory = self._due(watch_id)
+        self.assertEqual((directory / "state").read_text().strip(), "unroutable")
+        self.assertEqual((directory / "undelivered_class").read_text().strip(), "started")
+        self.assertIn("labels=note=class=terminal", (directory / "undelivered").read_text())
+
+        calls.write_text("")
+        self.mode.write_text("DONE\n")
+        PM.pm_sweep_watch(directory, self.config)
+        self.assertEqual((directory / "last").read_text().strip(), "DONE")
+        self.assertEqual((directory / "state").read_text().strip(), "unroutable")
+        self.assertEqual((directory / "undelivered_class").read_text().strip(), "terminal")
+        self.assertFalse(any(line.startswith("send ") for line in calls.read_text().splitlines()))
+
+        send_mode_file.write_text("ok\n")
+        PM._cli_poke([watch_id], self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertEqual((directory / "fires").read_text().strip(), "1")
+        self.assertFalse((directory / "undelivered").exists())
+        self.assertFalse((directory / "undelivered_class").exists())
+        self.assertTrue(any("class=terminal" in line for line in calls.read_text().splitlines()))
+
+        # Non-terminal started report with label containing class=terminal stays active after retry.
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            label_id, _ = self._register(
+                report_to="agent-1", labels="note=class=terminal",
+            )
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        label_dir = self._due(label_id)
+        self.assertEqual((label_dir / "state").read_text().strip(), "active")
+        self.assertEqual((label_dir / "undelivered_class").read_text().strip(), "started")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(label_dir, self.config)
+        self.assertEqual((label_dir / "state").read_text().strip(), "delivery-failed")
+        send_mode_file.write_text("ok\n")
+        PM.pm_sweep_watch(label_dir, self.config)
+        self.assertEqual((label_dir / "state").read_text().strip(), "active")
+
+        # Unclassified send failures stay delivery-failed and retry on sweeps 1..10,
+        # then skip 11..19 and retry on sweep 20.
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            backoff_id, _ = self._register(no_start_report=True, report_to="agent-1")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        backoff_dir = self._due(backoff_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(backoff_dir, self.config)
+        self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+
+        calls.write_text("")
+        for _ in range(10):
+            with contextlib.redirect_stderr(io.StringIO()):
+                PM.pm_sweep_watch(backoff_dir, self.config)
+            self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            10,
+        )
+
+        calls.write_text("")
+        for _ in range(9):
+            with contextlib.redirect_stderr(io.StringIO()):
+                PM.pm_sweep_watch(backoff_dir, self.config)
+            self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            0,
+        )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(backoff_dir, self.config)
+        self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            1,
+        )
+
+        send_mode_file.write_text("ok\n")
+        PM._cli_poke([backoff_id], self.config)
+        self.assertEqual((backoff_dir / "state").read_text().strip(), "terminal")
+
+        # Deadline bound: once past deadline, one forced attempt runs even during backoff;
+        # on failure, state becomes delivery-expired while keeping undelivered for inspection.
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            dl_id, _ = self._register(no_start_report=True, report_to="agent-1")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        dl_dir = self._due(dl_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(dl_dir, self.config)
+        # Put into backoff window (sweep_num 11 would normally skip retry).
+        (dl_dir / "delivery_failures").write_text("10\n")
+        PM.update_spec(dl_dir / "spec", "deadline", "1")
+        calls.write_text("")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(dl_dir, self.config)
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            1,
+        )
+        self.assertEqual((dl_dir / "state").read_text().strip(), "delivery-expired")
+        self.assertTrue((dl_dir / "undelivered").is_file())
+        self.assertIn("DELIVERY-EXPIRED", (dl_dir / "log").read_text())
+        calls.write_text("")
+        PM.pm_sweep_watch(dl_dir, self.config)
+        self.assertEqual(calls.read_text(), "")
+
+        # Pre-upgrade terminal pending report without undelivered_class marker
+        # still stops probing and ends terminal after a successful retry.
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            legacy_id, _ = self._register(no_start_report=True, report_to="agent-1")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        legacy_dir = self._due(legacy_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(legacy_dir, self.config)
+        (legacy_dir / "undelivered_class").unlink()
+        self.assertTrue(PM._has_final_undelivered(legacy_dir))
+        send_mode_file.write_text("ok\n")
+        PM.pm_sweep_watch(legacy_dir, self.config)
+        self.assertEqual((legacy_dir / "state").read_text().strip(), "terminal")
+        self.assertFalse((legacy_dir / "undelivered").exists())
+
+    def test_native_paseo_unroutable_ambiguous_and_daemon_failure(self):
+        ls_rc_file = Path(self.temp.name) / "ls-rc"
+        send_mode_file = Path(self.temp.name) / "send-mode"
+        agents_file = Path(self.temp.name) / "agents.json"
+        ls_rc_file.write_text("1\n")
+        send_mode_file.write_text("unroutable\n")
+        agents_file.write_text("[]\n")
+        self._script(
+            "paseo",
+            "case \"$1\" in\n"
+            "  ls)\n"
+            "    rc=$(cat '%s'); [ \"$rc\" -eq 0 ] || { printf 'daemon down\\n' >&2; exit \"$rc\"; }\n"
+            "    cat '%s' ;;\n"
+            "  send)\n"
+            "    mode=$(cat '%s')\n"
+            "    if [ \"$mode\" = unroutable ]; then\n"
+            "      printf 'Error: Failed to send message: Agent not found: %%s\\n' \"$6\" >&2; exit 1;\n"
+            "    fi\n"
+            "    exit 0 ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac" % (ls_rc_file, agents_file, send_mode_file),
+        )
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            watch_id, _ = self._register(no_start_report=True, report_to="gone")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        directory = self._due(watch_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(directory, self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "delivery-failed")
+        self.assertTrue((directory / "undelivered").is_file())
+
+        ls_rc_file.write_text("0\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(directory, self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "unroutable")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM._cli_poke([watch_id], self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "unroutable")
+
+        send_mode_file.write_text("ok\n")
+        PM._cli_poke([watch_id], self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertFalse((directory / "undelivered").exists())
+
+        agents_file.write_text(
+            '[{"id":"11111111-1111-1111-1111-111111111111","name":"dup"},'
+            '{"id":"22222222-2222-2222-2222-222222222222","name":"dup"}]\n'
+        )
+        self.mode.write_text("RUNNING\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            dup_id, _ = self._register(no_start_report=True, report_to="dup")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        dup_dir = self._due(dup_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()) as captured:
+            PM.pm_sweep_watch(dup_dir, self.config)
+        self.assertEqual((dup_dir / "state").read_text().strip(), "unroutable")
+        self.assertIn('ambiguous agent "dup"', captured.getvalue())
+
+    def test_deliver_paseo_queue_deprecated_alias_and_none_opts_out(self):
+        calls = Path(self.temp.name) / "alias-calls"
+        paseo = self._script(
+            "paseo",
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "case \"$1\" in ls) printf '[]\\n';; send) exit 0;; *) exit 2;; esac" % calls,
+        )
+        env = dict(os.environ)
+        env["PASEO_MONITOR_HOME"] = str(self.root)
+        env["PASEO_AGENT_ID"] = "agent-self"
+        env["PATH"] = os.pathsep.join([str(self.bin), os.path.dirname(sys.executable), "/usr/bin", "/bin"])
+        aliased = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
+             "--reason", "legacy", "--terminal", "DONE", "--no-start-report",
+             "--deliver", "paseo-queue", "--deadline", "+300"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(aliased.returncode, 0, aliased.stderr)
+        self.assertIn(
+            "WARN --deliver paseo-queue is deprecated; native Paseo queue delivery is now the default when --report-to is set",
+            aliased.stderr,
+        )
+        self.assertIn("delivery is best-effort", aliased.stdout)
+        aliased_id = aliased.stdout.split()[1]
+        aliased_dir = self.root / "watches" / aliased_id
+        aliased_spec = PM.read_spec(aliased_dir / "spec")
+        self.assertEqual(aliased_spec.get("deliver"), str(paseo))
+        self.assertEqual(aliased_spec.get("deliver_mode"), "paseo")
+        self.mode.write_text("DONE\n")
+        PM.pm_sweep_watch(self._due(aliased_id), self.config)
+        self.assertEqual((aliased_dir / "state").read_text().strip(), "terminal")
+        self.assertIn("send --behavior queue --no-wait agent-self MONITOR REPORT", calls.read_text())
+        self.mode.write_text("RUNNING\n")
+
+        defaulted = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
+             "--reason", "default", "--terminal", "DONE", "--deadline", "+300"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(defaulted.returncode, 0, defaulted.stderr)
+        self.assertIn("delivery is best-effort", defaulted.stdout)
+        defaulted_id = defaulted.stdout.split()[1]
+        self.assertEqual(PM.read_spec(self.root / "watches" / defaulted_id / "spec").get("deliver"), str(paseo))
+
+        opted_out = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
+             "--reason", "optout", "--terminal", "DONE", "--deliver", "none",
+             "--deadline", "+300"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(opted_out.returncode, 0, opted_out.stderr)
+        self.assertIn("delivery=none-configured", opted_out.stdout)
+
     def test_delivery_retry_captures_stderr_and_preserves_report(self):
         attempts = Path(self.temp.name) / "attempts"
         delivery = self._script(
@@ -1013,22 +1407,26 @@ class PublicCliFixTests(unittest.TestCase):
         self.assertFalse(grave.exists())
         self.assertFalse((self.root / "watches" / watch_id).exists())
 
-    def test_failsafe_fallback_prints_provider_or_placeholder(self):
+    def test_removed_failsafe_options_are_rejected(self):
         paseo = self.bin / "paseo"
-        paseo.write_text("#!/bin/sh\nprintf 'schedule failed\\n' >&2\nexit 9\n")
+        calls = self.root / "paseo-calls"
+        paseo.write_text("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %s\nexit 9\n" % calls)
         paseo.chmod(0o700)
         env = dict(os.environ)
         env["PASEO_MONITOR_HOME"] = str(self.root)
-        env["PATH"] = str(self.bin) + os.pathsep + os.path.dirname(sys.executable)
-        result = subprocess.run(
-            [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
-             "--reason", "failsafe", "--terminal", "DONE", "--failsafe",
-             "--provider", "provider-a", "--deadline", "+300"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, check=False,
-        )
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("--provider provider-a", result.stdout)
+        env["PATH"] = os.pathsep.join([str(self.bin), os.path.dirname(sys.executable), "/usr/bin", "/bin"])
+        for option in (["--failsafe"], ["--provider", "provider-a"],
+                       ["--max-runs", "1"], ["--expires-in", "5m"]):
+            result = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
+                 "--reason", "failsafe", "--terminal", "DONE"] + option +
+                ["--deadline", "+300"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("%s was removed" % option[0], result.stderr)
+        self.assertFalse(calls.exists())
 
     def test_p2_golden_fixtures_against_python_entrypoint(self):
         env = dict(os.environ)
