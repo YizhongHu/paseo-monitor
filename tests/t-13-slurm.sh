@@ -110,4 +110,100 @@ LOCK-C
 LOCK-D" "concurrent scripted SSH responses"
 assert_eq "$(wc -l < "$MOCK_DIR/ssh.script" | tr -d ' ')" 0 "concurrent script fully consumed"
 
+# Real remote-command execution with mock ssh/sacct/squeue:
+# a job that finishes between sweeps has squeue exit 1 ("Invalid job id") while
+# sacct returns COMPLETED; it must report terminal rather than network failure.
+cat > "$SANDBOX/bin/ssh" <<'EOF'
+#!/bin/sh
+printf 'ssh %s\n' "$*" >> "$MOCK_DIR/calls.log"
+shift 5
+sh -c "$1"
+EOF
+chmod +x "$SANDBOX/bin/ssh"
+
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'RUNNING\n'
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'RUNNING|None\n'
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+
+fin_reg="$($PMT_BIN watch --kind slurm --host cannon --job finished-between-1 --with-reason --no-start-report --deadline +300)" || fail "finished-between registration failed"
+fin_id=$(printf '%s\n' "$fin_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+fin_dir="$PM_HOME/watches/$fin_id"
+assert_eq "$(cat "$fin_dir/last")" RUNNING "finished-between initial state"
+
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'COMPLETED\n'
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'slurm_load_jobs error: Invalid job id specified\n' >&2
+exit 1
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+
+printf '%s\n' 0 > "$fin_dir/nextDue"
+$PMT_BIN _sweep || fail "finished-between sweep failed"
+assert_eq "$(cat "$fin_dir/last")" COMPLETED "finished-between terminal token"
+assert_eq "$(cat "$fin_dir/state")" terminal "finished-between terminal state"
+assert_eq "$(cat "$fin_dir/health")" '0 healthy' "finished-between healthy"
+assert_grep "$fin_dir/log" 'class=terminal.*new=COMPLETED' "finished-between terminal report"
+if grep -q 'PROBE-FAIL' "$fin_dir/log"; then fail "finished-between logged PROBE-FAIL"; fi
+
+# VANISHED still works when sacct is empty and squeue misses with Invalid job id.
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'RUNNING\n'
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'RUNNING|None\n'
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+vanish_real_reg="$($PMT_BIN watch --kind slurm --host cannon --job vanish-real-1 --with-reason --no-start-report --deadline +300)" || fail "vanish-real registration failed"
+vanish_real_id=$(printf '%s\n' "$vanish_real_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+vanish_real_dir="$PM_HOME/watches/$vanish_real_id"
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'slurm_load_jobs error: Invalid job id specified\n' >&2
+exit 1
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+printf '%s\n' 0 > "$vanish_real_dir/nextDue"
+$PMT_BIN _sweep || fail "vanish-real sweep failed"
+assert_eq "$(cat "$vanish_real_dir/last")" VANISHED "vanish-real token"
+
+# Real ssh failure (rc 255) is still classed as network.
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'RUNNING\n'
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'RUNNING|None\n'
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+net_reg="$($PMT_BIN watch --kind slurm --host cannon --job ssh-fail-1 --with-reason --no-start-report --deadline +300)" || fail "ssh-fail registration failed"
+net_id=$(printf '%s\n' "$net_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+net_dir="$PM_HOME/watches/$net_id"
+cat > "$SANDBOX/bin/ssh" <<'EOF'
+#!/bin/sh
+printf 'ssh: connect to host cannon port 22: Connection timed out\n' >&2
+exit 255
+EOF
+chmod +x "$SANDBOX/bin/ssh"
+printf '%s\n' 0 > "$net_dir/nextDue"
+$PMT_BIN _sweep || fail "ssh-fail sweep failed"
+assert_eq "$(cat "$net_dir/health")" '1 network' "ssh rc 255 network health"
+assert_grep "$net_dir/log" 'PROBE-FAIL class=network count=1 rc=255' "ssh rc 255 PROBE-FAIL"
+
 echo PASS: Slurm accounting, terminal, anomaly, reason, and SSH-round-trip behavior

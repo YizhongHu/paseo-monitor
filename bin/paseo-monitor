@@ -856,8 +856,17 @@ def _spec_probe(directory, spec, out, err, config):
             command = (
                 "sacct -X -j %s --parsable2 --noheader --format=State; "
                 "pr_sacct_rc=$?; printf '\\nPASEO_MONITOR_SQUEUE\\n'; "
-                "squeue -h -j %s -o '%%T|%%R'; pr_squeue_rc=$?; "
-                "[ $pr_sacct_rc -eq 0 ] && [ $pr_squeue_rc -eq 0 ]"
+                "exec 3>&1; "
+                "pr_squeue_err=$(squeue -h -j %s -o '%%T|%%R' 2>&1 1>&3 3>&-); "
+                "pr_squeue_rc=$?; exec 3>&-; "
+                "if [ \"$pr_sacct_rc\" -eq 0 ] && [ \"$pr_squeue_rc\" -ne 0 ]; then "
+                "case \"$pr_squeue_err\" in "
+                "*\"Invalid job id\"*|*\"invalid job id\"*) "
+                "pr_squeue_rc=0; pr_squeue_err=\"\" ;; "
+                "esac; fi; "
+                "[ -n \"$pr_squeue_err\" ] && printf '%%s\\n' \"$pr_squeue_err\" >&2; "
+                "if [ \"$pr_sacct_rc\" -ne 0 ]; then (exit \"$pr_sacct_rc\"); "
+                "else (exit \"$pr_squeue_rc\"); fi"
             ) % (quoted, quoted)
             rc = run_remote_probe(out, err, host, command, config=config)
         else:
