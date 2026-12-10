@@ -4,11 +4,58 @@ printf 'paseo %s\n' "$*" >> "$MOCK_DIR/calls.log"
 case "${1:-}" in
     ls)
         [ "${2:-}" = "--json" ] || exit 2
+        if [ "${MOCK_LS_RC:-0}" -ne 0 ]; then
+            printf '%s\n' "${MOCK_LS_ERR:-daemon unreachable}" >&2
+            exit "${MOCK_LS_RC}"
+        fi
         [ -s "$MOCK_DIR/agents.json" ] && cat "$MOCK_DIR/agents.json" || printf '[]\n'
         ;;
     inspect)
         [ "${3:-}" = "--json" ] || exit 2
         if [ -f "$MOCK_DIR/inspect.json" ]; then cat "$MOCK_DIR/inspect.json"; else printf '{}\n'; fi
+        ;;
+    send)
+        shift
+        behavior=""
+        no_wait=0
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --behavior)
+                    [ "$#" -ge 2 ] || exit 2
+                    behavior="$2"
+                    shift 2
+                    ;;
+                --no-wait)
+                    no_wait=1
+                    shift
+                    ;;
+                --)
+                    shift
+                    break
+                    ;;
+                -*)
+                    exit 2
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        target="${1:-}"
+        msg="${2:-}"
+        [ -n "$target" ] && [ -n "$msg" ] || exit 2
+        [ "$behavior" = "queue" ] && [ "$no_wait" -eq 1 ] || exit 2
+        if [ "${MOCK_SEND_UNROUTABLE:-0}" = 1 ]; then
+            printf 'Error: Failed to send message: Agent not found: %s\n' "$target" >&2
+            exit 1
+        fi
+        if [ -n "${MOCK_SEND_ERR:-}" ]; then
+            printf '%s\n' "$MOCK_SEND_ERR" >&2
+        fi
+        if [ "${MOCK_SEND_RC:-0}" -ne 0 ]; then
+            exit "${MOCK_SEND_RC}"
+        fi
+        printf '%s\n' "$msg" >> "$MOCK_DIR/send.log"
         ;;
     *) exit 2 ;;
 esac

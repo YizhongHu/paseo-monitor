@@ -14,7 +14,7 @@ The production implementation is a Python 3.8-compatible standard-library
 executable. The prior POSIX shell implementation remains at
 `bin/paseo-monitor.sh` as the one-release rollback path.
 
-Prefer this observe-half beside `paseo-queue`, which handles ordered delivery.
+Reports deliver through Paseo's native message queue (`paseo send --behavior queue --no-wait`) by default whenever a recipient is set.
 For cluster work, read `cluster-access`: cadence is bounded by facility policy.
 
 ## Minimum viable watch
@@ -23,9 +23,7 @@ For cluster work, read `cluster-access`: cadence is bounded by facility policy.
 paseo-monitor watch --kind slurm --host cannon --job 24211558 --deadline +3600
 ```
 
-`--report-to` defaults to `$PASEO_AGENT_ID`. Reports go to the caller's queue
-when `--deliver paseo-queue` is selected; without a delivery backend,
-registration records the watch and its reports locally.
+`--report-to` defaults to `$PASEO_AGENT_ID`. Whenever `--report-to` is set (explicitly or via `$PASEO_AGENT_ID`), reports deliver through Paseo's native queue (`paseo send --behavior queue --no-wait`) by default; pass `--deliver none` (or `--report-to ""`) to record locally without delivery.
 `status` reports `delivery=none-configured` and omits delivery-attempt fields when no backend is configured; reports remain in the local watch log only.
 
 ### Sandboxed callers
@@ -91,8 +89,9 @@ change reports, leaving `--max-fires 1` available for the terminal report.
 All lifecycle classes (`started`, `terminal`, `deadline`, `health`, `watch-removed`,
 and `exhausted`) bypass `--report-on` and `--report-transitions`. A registration
 delivery failure warns with the backend's stderr and records `undelivered`.
-Transient failures leave the watch active for retry; a queue exit 2 containing
-`no agent matches` marks it `unroutable` and stops sweeping until `poke`.
+Transient failures leave the watch active for retry; an unroutable recipient
+(`Agent not found` or `ambiguous agent`) marks it `unroutable` and stops
+sweeping until `poke`.
 
 Removing a watch that already reported stays silent; terminal, expired, and
 parked watches have already reported. `reap` stays silent because it removes
@@ -126,7 +125,7 @@ Examples:
 
 ```sh
 paseo-monitor watch --kind slurm --host cannon --job 24211558 \
-  --report-to "$PASEO_AGENT_ID" --deliver paseo-queue \
+  --report-to "$PASEO_AGENT_ID" \
   --context 'target=24211558 changed=queued; item=0fc2d958; sha=0123456789abcdef0123456789abcdef01234567; branch=main; purpose=wait for outputs; next-owner=caller; evidence=artifact:/path/to/receipt; prohibitions=no polling, no unstated verdicts'
 
 paseo-monitor watch --kind globus --task TASK-ID \
@@ -160,7 +159,7 @@ next action; one evidence line citing an artifact; and prohibitions. `branch`
 and `sha` are recommended label keys for `--label`, never CLI flags.
 
 Other common watch options are `--max-fires N`, `--no-start-report`, and
-`--deliver paseo-queue|COMMAND`; the complete syntax is shown by
+`--deliver paseo|none|COMMAND`; the complete syntax is shown by
 `paseo-monitor --help`.
 
 ### Labels and prohibitions

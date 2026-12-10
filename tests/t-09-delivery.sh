@@ -55,13 +55,70 @@ if grep -q 'prohibitions=' "$SANDBOX/delivered.log"; then
 fi
 
 printf 'RUNNING\n' > "$SANDBOX/mode"
-queue_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'queue test' --terminal DONE --report-transitions --no-start-report --report-to agent-123 --deliver paseo-queue --deadline +300)" || fail "paseo-queue registration failed"
+: > "$MOCK_DIR/calls.log"
+: > "$MOCK_DIR/send.log"
+queue_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'queue test' --terminal DONE --report-transitions --no-start-report --report-to agent-123 --deadline +300)" || fail "native queue registration failed"
+printf '%s\n' "$queue_registration" > "$SANDBOX/queue-reg.out"
+assert_grep "$SANDBOX/queue-reg.out" 'delivery is best-effort' "report-to enables default delivery"
 queue_id=$(printf '%s\n' "$queue_registration" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+assert_eq "$(sed -n 's/^deliver_mode=//p' "$PM_HOME/watches/$queue_id/spec")" paseo "default native deliver_mode"
 printf 'DONE\n' > "$SANDBOX/mode"
-$PMT_BIN _sweep || fail "paseo-queue delivery sweep failed"
-assert_grep "$MOCK_DIR/calls.log" 'paseo-queue add agent-123' "paseo-queue backend"
-assert_grep "$MOCK_DIR/send.log" 'MONITOR REPORT' "paseo-queue envelope"
-assert_eq "$(cat "$PM_HOME/watches/$queue_id/fires")" 1 "paseo-queue fire"
+$PMT_BIN _sweep || fail "native queue delivery sweep failed"
+assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait agent-123 MONITOR REPORT' "native paseo send backend"
+assert_grep "$MOCK_DIR/send.log" 'MONITOR REPORT' "native paseo envelope"
+assert_eq "$(cat "$PM_HOME/watches/$queue_id/fires")" 1 "native paseo fire"
+
+# Agent names in --report-to resolve to canonical IDs via paseo ls --json.
+cat > "$MOCK_DIR/agents.json" <<'EOF'
+[{"id":"11111111-1111-1111-1111-111111111111","name":"alpha"}]
+EOF
+: > "$MOCK_DIR/calls.log"
+: > "$MOCK_DIR/send.log"
+printf 'RUNNING\n' > "$SANDBOX/mode"
+named_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'name resolution test' --terminal DONE --no-start-report --report-to alpha --deadline +300)" || fail "named recipient registration failed"
+named_id=$(printf '%s\n' "$named_registration" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+printf 'DONE\n' > "$SANDBOX/mode"
+$PMT_BIN _sweep || fail "named recipient sweep failed"
+assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait 11111111-1111-1111-1111-111111111111 MONITOR REPORT' "resolved recipient id"
+assert_eq "$(cat "$PM_HOME/watches/$named_id/fires")" 1 "named recipient fire"
+: > "$MOCK_DIR/agents.json"
+
+# Legacy --deliver paseo-queue is rejected; --deliver none opts out.
+printf 'RUNNING\n' > "$SANDBOX/mode"
+if $PMT_BIN watch --script "$SANDBOX/probe" --reason 'legacy flag' --terminal DONE --report-to agent-123 --deliver paseo-queue --deadline +300 2>"$SANDBOX/legacy.err"; then
+    fail "legacy --deliver paseo-queue was accepted"
+fi
+assert_grep "$SANDBOX/legacy.err" 'paseo-queue was removed' "legacy paseo-queue rejection message"
+optout_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'opt out' --terminal DONE --no-start-report --report-to agent-123 --deliver none --deadline +300)" || fail "--deliver none registration failed"
+printf '%s\n' "$optout_registration" > "$SANDBOX/optout.out"
+assert_grep "$SANDBOX/optout.out" 'delivery=none-configured' "--deliver none disables delivery"
+optout_id=$(printf '%s\n' "$optout_registration" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+: > "$MOCK_DIR/calls.log"
+printf 'DONE\n' > "$SANDBOX/mode"
+$PMT_BIN _sweep || fail "--deliver none sweep failed"
+if grep -q 'paseo send' "$MOCK_DIR/calls.log"; then
+    fail "--deliver none invoked paseo send"
+fi
+assert_eq "$(cat "$PM_HOME/watches/$optout_id/fires")" 1 "--deliver none counts local fire"
+
+# Unroutable native delivery marks state=unroutable and pauses until poke.
+printf 'RUNNING\n' > "$SANDBOX/mode"
+unroutable_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'unroutable test' --terminal DONE --no-start-report --report-to missing-agent --deadline +300)" || fail "unroutable registration failed"
+unroutable_id=$(printf '%s\n' "$unroutable_registration" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+unroutable_dir="$PM_HOME/watches/$unroutable_id"
+printf 'DONE\n' > "$SANDBOX/mode"
+MOCK_SEND_UNROUTABLE=1 $PMT_BIN _sweep 2>"$SANDBOX/unroutable.err" || true
+assert_eq "$(cat "$unroutable_dir/state")" unroutable "unroutable state"
+[ -f "$unroutable_dir/undelivered" ] || fail "unroutable missing undelivered report"
+assert_grep "$SANDBOX/unroutable.err" 'delivery-unroutable' "unroutable warning"
+: > "$MOCK_DIR/calls.log"
+$PMT_BIN _sweep || fail "unroutable sweep skip failed"
+if grep -q 'paseo send' "$MOCK_DIR/calls.log"; then
+    fail "unroutable watch retried without poke"
+fi
+$PMT_BIN poke "$unroutable_id" >/dev/null || fail "poke on unroutable watch failed"
+assert_eq "$(cat "$unroutable_dir/state")" terminal "poke recovers unroutable watch"
+[ ! -e "$unroutable_dir/undelivered" ] || fail "poke left undelivered flag"
 
 cat > "$SANDBOX/failing-deliver" <<EOF
 #!/bin/sh
@@ -91,13 +148,13 @@ $PMT_BIN _sweep || fail "delivery retry sweep failed"
 assert_eq "$(cat "$retry_dir/fires")" 1 "retry counts delivery"
 [ ! -e "$retry_dir/undelivered" ] || fail "retry left undelivered flag"
 
-# Standalone mode must not require paseo-queue at all.
-rm -f "$SANDBOX/bin/paseo-queue"
+# Standalone mode must not require paseo or paseo-queue at all.
+rm -f "$SANDBOX/bin/paseo" "$SANDBOX/bin/paseo-queue"
 printf 'RUNNING\n' > "$SANDBOX/mode"
-standalone_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'standalone test' --terminal DONE --deadline +300)" || fail "standalone registration failed without paseo-queue"
+standalone_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'standalone test' --terminal DONE --deadline +300)" || fail "standalone registration failed without paseo"
 standalone_id=$(printf '%s\n' "$standalone_registration" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
 printf 'DONE\n' > "$SANDBOX/mode"
-$PMT_BIN _sweep || fail "standalone sweep failed without paseo-queue"
+$PMT_BIN _sweep || fail "standalone sweep failed without paseo"
 assert_eq "$(cat "$PM_HOME/watches/$standalone_id/fires")" 1 "standalone fire"
 
 echo PASS: pluggable delivery, retry, envelope, and standalone mode

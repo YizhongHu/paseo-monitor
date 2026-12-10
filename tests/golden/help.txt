@@ -10,7 +10,7 @@ Subcommands:
       [--terminal TOK,TOK] [--report-on TOK,TOK] [--report-transitions] \
       [--with-reason] [--dwell <n-sweeps>] [--label k=v ...] \
       [--prohibit <text>] [--max-fires <n>] [--no-start-report] \
-      [--deliver paseo-queue|<command>]
+      [--deliver paseo|none|<command>]
   watch --script <file> --reason "<why no kind fits>" \
       --terminal TOK,TOK [same common options as --kind]
       Register a snapshotted custom probe.

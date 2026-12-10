@@ -80,7 +80,7 @@ Subcommands:
       [--terminal TOK,TOK] [--report-on TOK,TOK] [--report-transitions] \
       [--with-reason] [--dwell <n-sweeps>] [--label k=v ...] \
       [--prohibit <text>] [--max-fires <n>] [--no-start-report] \
-      [--deliver paseo-queue|<command>]
+      [--deliver paseo|none|<command>]
   watch --script <file> --reason "<why no kind fits>" \
       --terminal TOK,TOK [same common options as --kind]
       Register a snapshotted custom probe.
@@ -905,6 +905,24 @@ pm_match_csv() {
     return 1
 }
  
+pm_delivery_is_unroutable() {
+    pdu_rc="$1"
+    pdu_err="$2"
+    pdu_mode="${3:-queue}"
+    pdu_lower="$(printf '%s' "$pdu_err" | tr 'A-Z' 'a-z')"
+    if [ "$pdu_mode" = paseo ]; then
+        [ "$pdu_rc" -ne 0 ] || return 1
+        case "$pdu_lower" in
+            *"agent not found"*|*"no agent matches"*|*"ambiguous agent"*|*"agent is archived"*)
+                return 0
+                ;;
+        esac
+        return 1
+    fi
+    [ "$pdu_rc" -eq 2 ] && case "$pdu_lower" in *"no agent matches"*) return 0 ;; esac
+    return 1
+}
+
 pm_deliver() {
     # pm_deliver <watch-dir> <report> -- one optional push backend.
     pmd_dir="$1"
@@ -912,16 +930,59 @@ pm_deliver() {
     pmd_backend="$(pm_spec_value deliver "$pmd_dir/spec")"
     [ -n "$pmd_backend" ] || return 0
     pmd_mode="$(pm_spec_value deliver_mode "$pmd_dir/spec")"
+    if [ -z "$pmd_mode" ] && [ "$(basename "$pmd_backend")" = paseo ]; then
+        pmd_mode=paseo
+    fi
     pmd_err="$pmd_dir/.delivery.stderr"
-    rm -f "$pmd_err"
-    if [ "$pmd_mode" = queue ] || [ "$pmd_backend" = paseo-queue ]; then
+    pmd_out="$pmd_dir/.delivery.stdout"
+    pmd_unroutable_file="$pmd_dir/.delivery.unroutable"
+    rm -f "$pmd_err" "$pmd_out"
+    pmd_unroutable=0
+    if [ "$pmd_mode" = paseo ] || [ "$pmd_mode" = queue ] || [ "$pmd_backend" = paseo-queue ]; then
         pmd_agent="$(pm_spec_value report_to "$pmd_dir/spec")"
         if [ -z "$pmd_agent" ]; then
             printf 'paseo-monitor: WARN delivery-failed watch=%s backend=%s\n' \
                 "$(basename "$pmd_dir")" "$pmd_backend" >&2
             printf 'delivery backend requires report_to\n' > "$pmd_err"
+            rm -f "$pmd_unroutable_file"
             return 1
         fi
+    fi
+    if [ "$pmd_mode" = paseo ]; then
+        pmd_ls_json="$("$pmd_backend" ls --json 2>"$pmd_err")"
+        pmd_rc=$?
+        if [ "$pmd_rc" -eq 0 ]; then
+            pmd_match="$(printf '%s' "$pmd_ls_json" | pm_match_agent "$pmd_agent" 2>/dev/null || printf 'INVALID')"
+            pmd_match_tag="$(printf '%s\n' "$pmd_match" | cut -f1)"
+            case "$pmd_match_tag" in
+                MATCH)
+                    pmd_target="$(printf '%s\n' "$pmd_match" | cut -f2)"
+                    ;;
+                AMBIGUOUS)
+                    printf 'paseo-monitor: ambiguous agent "%s"\n' "$pmd_agent" > "$pmd_err"
+                    pmd_rc=2
+                    pmd_unroutable=1
+                    pmd_target=""
+                    ;;
+                INVALID)
+                    printf 'paseo ls --json returned invalid JSON\n' > "$pmd_err"
+                    pmd_rc=1
+                    pmd_target=""
+                    ;;
+                *)
+                    pmd_target="$pmd_agent"
+                    ;;
+            esac
+            if [ -n "$pmd_target" ]; then
+                "$pmd_backend" send --behavior queue --no-wait "$pmd_target" "$pmd_report" >"$pmd_out" 2>"$pmd_err"
+                pmd_rc=$?
+                if [ "$pmd_rc" -ne 0 ] && [ ! -s "$pmd_err" ] && [ -s "$pmd_out" ]; then
+                    cp "$pmd_out" "$pmd_err"
+                fi
+            fi
+        fi
+        rm -f "$pmd_out"
+    elif [ "$pmd_mode" = queue ] || [ "$pmd_backend" = paseo-queue ]; then
         printf '%s\n' "$pmd_report" | "$pmd_backend" add "$pmd_agent" 2>"$pmd_err"
         pmd_rc=$?
     else
@@ -931,12 +992,19 @@ pm_deliver() {
     if [ "$pmd_rc" -ne 0 ]; then
         pmd_err_text="$(dd bs=1 count=8192 < "$pmd_err" 2>/dev/null || printf '')"
         printf '%s' "$pmd_err_text" > "$pmd_err"
-        printf 'paseo-monitor: WARN delivery-failed watch=%s backend=%s rc=%s\n' \
-            "$(basename "$pmd_dir")" "$pmd_backend" "$pmd_rc" >&2
+        if [ "$pmd_unroutable" -eq 1 ] || ( ( [ "$pmd_mode" = paseo ] || [ "$pmd_mode" = queue ] || [ "$pmd_backend" = paseo-queue ] ) && pm_delivery_is_unroutable "$pmd_rc" "$pmd_err_text" "${pmd_mode:-queue}" ); then
+            pm_atomic_write "$pmd_unroutable_file" 1 || :
+            pmd_label=delivery-unroutable
+        else
+            rm -f "$pmd_unroutable_file"
+            pmd_label=delivery-failed
+        fi
+        printf 'paseo-monitor: WARN %s watch=%s backend=%s rc=%s\n' \
+            "$pmd_label" "$(basename "$pmd_dir")" "$pmd_backend" "$pmd_rc" >&2
         [ -n "$pmd_err_text" ] && printf '%s\n' "$pmd_err_text" >&2
         return "$pmd_rc"
     fi
-    rm -f "$pmd_err"
+    rm -f "$pmd_err" "$pmd_unroutable_file"
     return 0
 }
 
@@ -1087,7 +1155,11 @@ pm_report_event() {
     pre_delivery_err="$(cat "$pre_dir/.delivery.stderr" 2>/dev/null || printf '')"
     log_line "$pre_dir" DELIVERY-FAILED "$pre_delivery_err" || :
     pm_atomic_write "$pre_dir/undelivered" "$pre_report" || :
-    set_state "$pre_dir" delivery-failed || :
+    if [ -f "$pre_dir/.delivery.unroutable" ]; then
+        set_state "$pre_dir" unroutable || :
+    else
+        set_state "$pre_dir" delivery-failed || :
+    fi
     return 1
 }
 pm_announce_exhaustion() {
@@ -1184,6 +1256,7 @@ pm_sweep_watch() {
     [ -f "$psw_dir/spec" ] || return 0
     psw_kind="$(pm_spec_value kind "$psw_dir/spec")"
     psw_state="$(cat "$psw_dir/state" 2>/dev/null || printf 'active')"
+    [ "$psw_state" = unroutable ] && return 0
     psw_now="$(pm_now)"
     if [ -f "$psw_dir/undelivered" ]; then
         psw_pending="$(cat "$psw_dir/undelivered" 2>/dev/null || printf '')"
@@ -1202,18 +1275,17 @@ pm_sweep_watch() {
                         ;;
                 esac
                 rm -f "$psw_dir/undelivered"
-                if [ "$psw_state" = delivery-failed ]; then
-                    case "$psw_pending" in
-                        *class=deadline*) set_state "$psw_dir" expired || : ;;
-                        *class=terminal*) set_state "$psw_dir" terminal || : ;;
-                        *) set_state "$psw_dir" active || : ;;
-                    esac
-                fi
+                case "$psw_pending" in
+                    *class=deadline*) set_state "$psw_dir" expired || : ;;
+                    *class=terminal*) set_state "$psw_dir" terminal || : ;;
+                    *) [ "$psw_state" = delivery-failed ] && set_state "$psw_dir" active || : ;;
+                esac
                 log_line "$psw_dir" DELIVERY-RETRY "$(printf '%s' "$psw_pending" | cut -c1-256)" || :
                 psw_state="$(cat "$psw_dir/state" 2>/dev/null || printf 'active')"
                 pm_announce_exhaustion "$psw_dir" || :
             else
                 psw_delivery_err="$(cat "$psw_dir/.delivery.stderr" 2>/dev/null || printf '')"
+                [ -f "$psw_dir/.delivery.unroutable" ] && set_state "$psw_dir" unroutable || :
                 log_line "$psw_dir" DELIVERY-RETRY-FAILED "$psw_delivery_err" || :
                 return 0
             fi
@@ -1506,9 +1578,24 @@ pm_watch_main() {
     esac
     pm_kind_helper "$pwm_kind" || return 2
     pwm_helper="$PM_RESOLVED_BINARY"
+    if [ "$pwm_deliver" = paseo-queue ]; then
+        echo "paseo-monitor: --deliver paseo-queue was removed: native Paseo queue delivery (paseo send) is now used automatically when --report-to is set" >&2
+        return 2
+    fi
+    if [ "$pwm_deliver" = none ]; then
+        pwm_deliver=""
+        pwm_deliver_mode=""
+    elif [ -z "$pwm_deliver" ] && [ -n "$pwm_report_to" ]; then
+        pwm_deliver=paseo
+        pwm_deliver_mode=paseo
+    elif [ -n "$pwm_deliver" ]; then
+        if [ "$pwm_deliver" = paseo ] || [ "$(basename "$pwm_deliver")" = paseo ]; then
+            pwm_deliver_mode=paseo
+            [ -n "$pwm_report_to" ] || { echo "paseo-monitor: --deliver paseo requires --report-to or PASEO_AGENT_ID" >&2; return 2; }
+        fi
+    fi
     if [ -n "$pwm_deliver" ]; then
         pwm_deliver_name="$pwm_deliver"
-        [ "$pwm_deliver_name" = paseo-queue ] && pwm_deliver_mode=queue
         pm_resolve_binary "$pwm_deliver_name" || return 2
         pwm_deliver="$PM_RESOLVED_BINARY"
     fi
@@ -1625,10 +1712,16 @@ labels=$pwm_labels"
     if [ "$pwm_sandbox" -eq 0 ]; then
         if pm_terminal_token "$PM_PARSED_TOKEN" "$pwm_terminal"; then
             pm_report_event "$pwm_dir" terminal "(none)" "$PM_PARSED_TOKEN" "$PM_PARSED_DETAIL" || :
-            [ -f "$pwm_dir/undelivered" ] || set_state "$pwm_dir" terminal || :
+            if [ ! -f "$pwm_dir/undelivered" ]; then
+                set_state "$pwm_dir" terminal || :
+            elif [ -f "$pwm_dir/.delivery.unroutable" ]; then
+                set_state "$pwm_dir" unroutable || :
+            else
+                set_state "$pwm_dir" active || :
+            fi
         elif [ "$pwm_start_report" -eq 1 ]; then
             pm_report_event "$pwm_dir" started "(none)" "$PM_PARSED_TOKEN" "$PM_PARSED_DETAIL" 1 0 || :
-            [ -f "$pwm_dir/undelivered" ] && set_state "$pwm_dir" active || :
+            [ -f "$pwm_dir/undelivered" ] && [ ! -f "$pwm_dir/.delivery.unroutable" ] && set_state "$pwm_dir" active || :
         fi
     fi
     rm -f "$pwm_out" "$pwm_err"
@@ -1689,6 +1782,7 @@ pm_status_one() {
     fi
     case "$pso_state" in
         parked) printf 'paseo-monitor: WARN watch=%s state=parked; will not probe until poked\n' "$pso_id" >&2 ;;
+        unroutable) printf 'paseo-monitor: WARN watch=%s state=unroutable; fix recipient and poke to retry\n' "$pso_id" >&2 ;;
         delivery-failed) printf 'paseo-monitor: WARN watch=%s state=delivery-failed\n' "$pso_id" >&2 ;;
     esac
     [ "$pso_undelivered" = yes ] && printf 'paseo-monitor: WARN watch=%s undelivered=yes\n' "$pso_id" >&2
@@ -1978,10 +2072,12 @@ pm_poke() {
     acquire_lock "$PM_HOME" || return 1
     trap 'release_lock "$PM_HOME"' 0 1 2 3 15
     pmp_state="$(cat "$pmp_dir/state" 2>/dev/null || printf 'active')"
-    [ "$pmp_state" = parked ] && {
-        set_state "$pmp_dir" active || :
-        log_line "$pmp_dir" POKE "resumed parked watch" || :
-    }
+    case "$pmp_state" in
+        parked|unroutable)
+            set_state "$pmp_dir" active || :
+            log_line "$pmp_dir" POKE "resumed $pmp_state watch" || :
+            ;;
+    esac
     pm_atomic_write "$pmp_dir/nextDue" 0 || :
     pm_sweep_watch "$pmp_dir"
 }

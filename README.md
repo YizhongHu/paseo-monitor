@@ -15,10 +15,15 @@ and interpreter resolver remain POSIX `sh` transition tooling.
 ## CLI
 
 The CLI observes and records without requiring a delivery backend.
-With no backend, registration and `status` explicitly say `delivery=none-configured`; reports remain available in the local watch log only.
-Optional delivery uses one direct-argv backend: `--deliver paseo-queue` pipes
-the report to `paseo-queue add <report-to>`, while `--deliver <command>` pipes
-it to an arbitrary executable. Terminal transitions are reported by default;
+When `--report-to` is set (explicitly or via `$PASEO_AGENT_ID`), delivery
+defaults to Paseo's native queue via `paseo send --behavior queue --no-wait`.
+Agent IDs, ID prefixes, and unique agent names in `--report-to` resolve via
+`paseo ls --json` at delivery time. Pass `--deliver none` (or `--report-to ""`)
+to record locally without delivery; with no backend, registration and `status`
+explicitly say `delivery=none-configured` and reports remain in the local watch
+log only. `--deliver <command>` pipes reports to an arbitrary executable; the
+retired `--deliver paseo-queue` flag is rejected with exit 2. Terminal
+transitions are reported by default;
 `--report-transitions` opts into intermediate changes, and `--report-on`
 narrows them to selected tokens. At registration, once the synchronous probe
 succeeds, it emits a `class=started` report by default for a non-terminal first
@@ -33,8 +38,9 @@ Terminal, health, deadline, cancellation, and exhaustion reports bypass
 `--report-on` and `--report-transitions`; intermediate transitions remain
 opt-in. If the delivery backend refuses the registration report, the
 watch remains active, warns with the backend's stderr, records `undelivered`,
-and retries on the next sweep. A queue delivery that returns exit 2 with
-`no agent matches` is instead marked `unroutable`: sweeping stops until the
+and retries on the next sweep. A native Paseo delivery that fails with
+`Agent not found` or `ambiguous agent` (or a legacy queue exit 2 with
+`no agent matches`) is instead marked `unroutable`: sweeping stops until the
 recipient is fixed and `poke <id>` explicitly retries the preserved report.
 
 `rm <id>` or `rm --all` reports `class=watch-removed` for every nonterminal,
@@ -228,6 +234,6 @@ are covered by:
 python3 -m unittest discover -s tests -p 'test_paseo_monitor.py'
 ```
 
-Each test creates a fresh temporary sandbox and places mock `paseo`,
-`paseo-queue`, and `ssh` commands first on `PATH`. Tests never use a real
+Each test creates a fresh temporary sandbox and places mock `paseo`
+and `ssh` commands first on `PATH`. Tests never use a real
 cluster, daemon, or user monitor state.

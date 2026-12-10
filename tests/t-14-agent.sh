@@ -40,11 +40,11 @@ pmt_sweep_minimal_path || fail "back-filled legacy watch failed under minimal PA
 cat > "$MOCK_DIR/inspect.json" <<'EOF'
 {"Status":"running","Archived":false,"PendingPermissions":[],"UpdatedAt":"2026-08-27T01:08:09Z"}
 EOF
-d7_reg="$($PMT_BIN watch --kind agent --agent agent-1 --report-on IDLE --report-to agent-2 --no-start-report --deliver paseo-queue --deadline +300)" || fail "minimal-path delivery registration failed"
+d7_reg="$($PMT_BIN watch --kind agent --agent agent-1 --report-on IDLE --report-to agent-2 --no-start-report --deadline +300)" || fail "minimal-path delivery registration failed"
 d7_id=$(printf '%s\n' "$d7_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
 d7_dir="$PM_HOME/watches/$d7_id"
 assert_eq "$(sed -n 's/^helper=//p' "$d7_dir/spec")" "$SANDBOX/bin/paseo" "minimal-path helper absolute"
-assert_eq "$(sed -n 's/^deliver=//p' "$d7_dir/spec")" "$SANDBOX/bin/paseo-queue" "minimal-path delivery absolute"
+assert_eq "$(sed -n 's/^deliver=//p' "$d7_dir/spec")" "$SANDBOX/bin/paseo" "minimal-path delivery absolute"
 printf '%s\n' 9999999999 > "$agent_dir/nextDue"
 cat > "$MOCK_DIR/inspect.json" <<'EOF'
 {"Status":"idle","Archived":false,"PendingPermissions":[],"UpdatedAt":"2026-08-27T01:09:10Z"}
@@ -60,7 +60,7 @@ cat > "$MOCK_DIR/inspect.json" <<'EOF'
 EOF
 printf '%s\n' RUNNING > "$agent_dir/last"
 rm -f "$agent_dir/dwell"
-assert_grep "$MOCK_DIR/calls.log" 'paseo-queue add agent-2' "minimal-path delivery executed"
+assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait agent-2' "minimal-path delivery executed"
 printf '%s\n' 0 > "$agent_dir/nextDue"
 
 # A one-sweep running/idle flap is held as a candidate and not reported.
