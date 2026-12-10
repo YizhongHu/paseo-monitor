@@ -40,7 +40,6 @@ SPEC_KEYS = (
 STDOUT_CAP = 4096
 STDERR_CAP = 8192
 SWEEP_PARALLELISM = 4
-DELIVERY_MAX_RETRIES = 10
 
 
 def _uint(value, default):
@@ -1251,19 +1250,27 @@ def deliver_report(directory, report, config=CONFIG, sweeper=False):
     return True
 
 
-def _mark_undelivered(directory, report, count_fire, state="delivery-failed"):
+def _mark_undelivered(directory, report, count_fire, state="delivery-failed",
+                      classification=""):
     directory = Path(directory)
     atomic_write(directory / "undelivered", report)
     if not (directory / "undelivered_at").is_file():
         atomic_write(directory / "undelivered_at", str(pm_now()))
     atomic_write(directory / "undelivered_count_fire", "1" if count_fire else "0")
+    if classification:
+        atomic_write(directory / "undelivered_class", classification)
+    else:
+        try:
+            (directory / "undelivered_class").unlink()
+        except FileNotFoundError:
+            pass
     set_state(directory, state)
 
 
 def _clear_undelivered(directory):
     directory = Path(directory)
     for name in ("undelivered", "undelivered_at", "undelivered_count_fire",
-                 "delivery_failures", ".delivery.unroutable"):
+                 "undelivered_class", "delivery_failures", ".delivery.unroutable"):
         try:
             (directory / name).unlink()
         except FileNotFoundError:
@@ -1271,11 +1278,12 @@ def _clear_undelivered(directory):
 
 
 def _has_final_undelivered(directory):
-    pending = Path(directory) / "undelivered"
-    if not pending.is_file():
+    marker = Path(directory) / "undelivered_class"
+    if not marker.is_file():
         return False
-    text = pending.read_text(encoding="utf-8", errors="replace")
-    return bool(re.search(r"\bclass=(terminal|deadline)\b", text))
+    return marker.read_text(encoding="utf-8", errors="replace").strip() in (
+        "terminal", "deadline",
+    )
 
 
 def report_event(directory, classification, old, new, detail, config=CONFIG,
@@ -1346,7 +1354,10 @@ def report_event(directory, classification, old, new, detail, config=CONFIG,
         log_line(directory, "DELIVERY-PARKED",
                  "delivery deferred (state=%s); recorded latest report in undelivered" % parked_state,
                  config=config)
-        _mark_undelivered(directory, report, count_fire, state=parked_state)
+        _mark_undelivered(
+            directory, report, count_fire, state=parked_state,
+            classification=classification,
+        )
         return False
     if deliver_report(directory, report, config, sweeper=sweeper):
         if count_fire:
@@ -1361,6 +1372,7 @@ def report_event(directory, classification, old, new, detail, config=CONFIG,
         directory, report, count_fire,
         state="unroutable" if (directory / ".delivery.unroutable").is_file()
         else "delivery-failed",
+        classification=classification,
     )
     return False
 
@@ -1384,6 +1396,12 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         _clear_undelivered(directory)
         set_state(directory, "delivery-expired")
         return False
+    failures_path = directory / "delivery_failures"
+    prior = _uint(failures_path.read_text().strip(), 0) if failures_path.is_file() else 0
+    sweep_num = prior + 1
+    if sweeper and sweep_num > 10 and sweep_num % 10 != 0:
+        atomic_write(failures_path, str(sweep_num))
+        return False
     report = pending.read_text(encoding="utf-8", errors="replace")
     if not deliver_report(directory, report, config, sweeper=sweeper):
         error = (directory / ".delivery.stderr").read_text(
@@ -1392,16 +1410,8 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         if (directory / ".delivery.unroutable").is_file():
             set_state(directory, "unroutable")
         else:
-            failures_path = directory / "delivery_failures"
-            failures = _uint(failures_path.read_text().strip(), 0) + 1 if failures_path.is_file() else 1
-            atomic_write(failures_path, str(failures))
-            if failures >= DELIVERY_MAX_RETRIES:
-                atomic_write(directory / ".delivery.unroutable", "1")
-                set_state(directory, "unroutable")
-                log_line(directory, "DELIVERY-UNROUTABLE",
-                         "consecutive_failures=%s" % failures, config=config)
-            else:
-                set_state(directory, "delivery-failed")
+            atomic_write(failures_path, str(sweep_num))
+            set_state(directory, "delivery-failed")
         log_line(directory, "DELIVERY-RETRY-FAILED", error, config=config)
         return False
     count_fire = True
@@ -1412,9 +1422,11 @@ def _retry_undelivered(directory, config=CONFIG, sweeper=False):
         fires_path = directory / "fires"
         fires = _uint(fires_path.read_text().strip(), 0) if fires_path.is_file() else 0
         atomic_write(fires_path, str(fires + 1))
+    class_path = directory / "undelivered_class"
+    classification = class_path.read_text(
+        encoding="utf-8", errors="replace"
+    ).strip() if class_path.is_file() else ""
     _clear_undelivered(directory)
-    match = re.search(r"\bclass=([^ ]+)", report)
-    classification = match.group(1) if match else ""
     if classification == "deadline":
         set_state(directory, "expired")
     elif classification == "terminal":

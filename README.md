@@ -40,15 +40,17 @@ Terminal, health, deadline, cancellation, and exhaustion reports bypass
 `--report-on` and `--report-transitions`; intermediate transitions remain
 opt-in. If the delivery backend refuses the registration report, the
 watch remains active, warns with the backend's stderr, records `undelivered`,
-and retries on the next sweep (for up to 10 consecutive failed retry sweeps on
-unclassified failures before marking `unroutable`). A native Paseo delivery
-that fails with `Agent not found`, `ambiguous agent`, or `agent is archived`
-(or a legacy queue exit 2 with `no agent matches`) is immediately marked
-`unroutable`. While a watch is `undelivered` or `unroutable`, it keeps probing
-on each sweep and recording state changes locally (updating `undelivered` to the
-latest pending report) so a terminal state is never lost; only delivery is
-parked when `unroutable`, until the recipient is fixed and `poke <id>`
-re-sends the latest pending report.
+and retries with backoff until the watch deadline (every sweep for the first 10
+failed sweeps, then every 10th sweep). `unroutable` is reserved for a confirmed
+absent, ambiguous, or archived recipient (`Agent not found`, `ambiguous agent`,
+`agent is archived`, or legacy queue exit 2 with `no agent matches`). While a
+watch is `undelivered` or `unroutable`, it keeps probing on each sweep and
+recording state changes locally; only the latest pending report is kept (so
+intermediate transitions may be dropped while the terminal report is kept), and
+when `unroutable`, delivery stays parked until the recipient is fixed and
+`poke <id>` re-sends the latest pending report. Delivery is at-least-once: a
+`paseo send` that times out after Paseo has already queued the message can
+deliver twice.
 
 `rm <id>` or `rm --all` reports `class=watch-removed` for every nonterminal,
 nonexpired, nonparked watch, even when it has already delivered intermediate

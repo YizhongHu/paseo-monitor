@@ -154,20 +154,22 @@ $PMT_BIN poke "$unroutable_id" >/dev/null || fail "poke on unroutable watch fail
 assert_eq "$(cat "$unroutable_dir/state")" terminal "poke recovers unroutable watch"
 [ ! -e "$unroutable_dir/undelivered" ] || fail "poke left undelivered flag"
 
-# While unroutable, sweeping continues probing locally and records terminal state for poke.
+# While unroutable (even with a label containing class=terminal on a non-terminal report),
+# sweeping continues probing locally and records terminal state for poke.
 printf 'RUNNING\n' > "$SANDBOX/mode"
-parked_probe_reg="$(MOCK_SEND_UNROUTABLE=1 $PMT_BIN watch --script "$SANDBOX/probe" --reason 'probe while unroutable' --terminal DONE --report-to missing-agent --deadline +300 2>"$SANDBOX/parked-reg.err")" || fail "parked-probe registration failed"
+parked_probe_reg="$(MOCK_SEND_UNROUTABLE=1 $PMT_BIN watch --script "$SANDBOX/probe" --reason 'probe while unroutable' --terminal DONE --label note=class=terminal --report-to missing-agent --deadline +300 2>"$SANDBOX/parked-reg.err")" || fail "parked-probe registration failed"
 parked_probe_id=$(printf '%s\n' "$parked_probe_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
 parked_probe_dir="$PM_HOME/watches/$parked_probe_id"
 assert_eq "$(cat "$parked_probe_dir/state")" unroutable "started unroutable state"
-assert_grep "$parked_probe_dir/undelivered" 'class=started' "initial undelivered is started"
+assert_eq "$(cat "$parked_probe_dir/undelivered_class")" started "undelivered_class ignores label text"
+assert_grep "$parked_probe_dir/undelivered" 'labels=note=class=terminal' "non-terminal report carries class=terminal label"
 : > "$MOCK_DIR/calls.log"
 : > "$MOCK_DIR/send.log"
 printf 'DONE\n' > "$SANDBOX/mode"
 $PMT_BIN _sweep || fail "sweep while unroutable failed"
 assert_eq "$(cat "$parked_probe_dir/last")" DONE "probe updated last token while unroutable"
 assert_eq "$(cat "$parked_probe_dir/state")" unroutable "state stays unroutable before poke"
-assert_grep "$parked_probe_dir/undelivered" 'class=terminal' "latest pending report is terminal"
+assert_eq "$(cat "$parked_probe_dir/undelivered_class")" terminal "latest pending marker is terminal"
 if grep -q 'paseo send' "$MOCK_DIR/calls.log"; then
     fail "unroutable watch called paseo send before poke"
 fi
@@ -177,25 +179,56 @@ assert_eq "$(cat "$parked_probe_dir/fires")" 1 "poke counted terminal fire"
 assert_grep "$MOCK_DIR/send.log" 'class=terminal.*old=RUNNING new=DONE' "poke delivered terminal report"
 [ ! -e "$parked_probe_dir/undelivered" ] || fail "poke left terminal undelivered flag"
 
-# Unclassified send failures become unroutable after 10 consecutive failed sweeps.
+# Transient/unclassified send failures stay delivery-failed and retry with backoff:
+# every sweep for the first 10, then every 10th sweep.
 printf 'RUNNING\n' > "$SANDBOX/mode"
-bound_reg="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'bounded retry test' --terminal DONE --no-start-report --report-to agent-123 --deadline +300)" || fail "bounded retry registration failed"
-bound_id=$(printf '%s\n' "$bound_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
-bound_dir="$PM_HOME/watches/$bound_id"
+backoff_reg="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'backoff retry test' --terminal DONE --no-start-report --report-to agent-123 --deadline +300)" || fail "backoff retry registration failed"
+backoff_id=$(printf '%s\n' "$backoff_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+backoff_dir="$PM_HOME/watches/$backoff_id"
 printf 'DONE\n' > "$SANDBOX/mode"
 MOCK_SEND_RC=1 MOCK_SEND_ERR="transient unclassified error" $PMT_BIN _sweep 2>/dev/null || true
-assert_eq "$(cat "$bound_dir/state")" delivery-failed "initial unclassified failure state"
+assert_eq "$(cat "$backoff_dir/state")" delivery-failed "initial unclassified failure state"
+: > "$MOCK_DIR/calls.log"
 sweep_i=1
-while [ "$sweep_i" -le 9 ]; do
+while [ "$sweep_i" -le 10 ]; do
     MOCK_SEND_RC=1 MOCK_SEND_ERR="transient unclassified error" $PMT_BIN _sweep 2>/dev/null || true
-    assert_eq "$(cat "$bound_dir/state")" delivery-failed "unclassified failure sweep $sweep_i stays delivery-failed"
+    assert_eq "$(cat "$backoff_dir/state")" delivery-failed "sweep $sweep_i stays delivery-failed"
     sweep_i=$((sweep_i + 1))
 done
+assert_eq "$(grep -c '^paseo send ' "$MOCK_DIR/calls.log")" 10 "first 10 sweeps all retried"
+: > "$MOCK_DIR/calls.log"
+while [ "$sweep_i" -le 19 ]; do
+    MOCK_SEND_RC=1 MOCK_SEND_ERR="transient unclassified error" $PMT_BIN _sweep 2>/dev/null || true
+    assert_eq "$(cat "$backoff_dir/state")" delivery-failed "backoff sweep $sweep_i stays delivery-failed"
+    sweep_i=$((sweep_i + 1))
+done
+assert_eq "$(grep -c '^paseo send ' "$MOCK_DIR/calls.log")" 0 "sweeps 11-19 skipped delivery retry"
 MOCK_SEND_RC=1 MOCK_SEND_ERR="transient unclassified error" $PMT_BIN _sweep 2>/dev/null || true
-assert_eq "$(cat "$bound_dir/state")" unroutable "10th failed sweep marks unroutable"
-assert_grep "$bound_dir/log" 'DELIVERY-UNROUTABLE consecutive_failures=10' "bounded retry log evidence"
-$PMT_BIN poke "$bound_id" >/dev/null || fail "poke after bounded unroutable failed"
-assert_eq "$(cat "$bound_dir/state")" terminal "poke recovers bounded unroutable"
+assert_eq "$(cat "$backoff_dir/state")" delivery-failed "20th sweep stays delivery-failed"
+assert_eq "$(grep -c '^paseo send ' "$MOCK_DIR/calls.log")" 1 "20th sweep retried delivery"
+$PMT_BIN poke "$backoff_id" >/dev/null || fail "poke after backoff failed"
+assert_eq "$(cat "$backoff_dir/state")" terminal "poke recovers delivery-failed watch"
+
+# Large (>4 MiB) paseo ls --json output is not truncated by sh cap.
+python3 - "$MOCK_DIR/agents.json" <<'PY'
+import json, sys
+pad = "x" * 900
+entries = [{"id": "00000000-0000-0000-0000-%012d" % i, "name": "pad-%d" % i, "pad": pad} for i in range(4500)]
+entries.append({"id": "11111111-1111-1111-1111-111111111111", "name": "big-fleet-target", "archivedAt": None})
+with open(sys.argv[1], "w") as fh:
+    json.dump(entries, fh)
+PY
+ls_bytes=$(wc -c < "$MOCK_DIR/agents.json" | tr -d ' ')
+[ "$ls_bytes" -gt 4194304 ] || fail "expected >4 MiB agents.json fixture, got $ls_bytes"
+: > "$MOCK_DIR/calls.log"
+printf 'RUNNING\n' > "$SANDBOX/mode"
+big_reg="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'large ls test' --terminal DONE --no-start-report --report-to big-fleet-target --deadline +300)" || fail "large ls registration failed"
+big_id=$(printf '%s\n' "$big_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+printf 'DONE\n' > "$SANDBOX/mode"
+$PMT_BIN _sweep || fail "large ls sweep failed"
+assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait 11111111-1111-1111-1111-111111111111 MONITOR REPORT' "resolved >4 MiB ls target"
+assert_eq "$(cat "$PM_HOME/watches/$big_id/state")" terminal "large ls watch terminal"
+: > "$MOCK_DIR/agents.json"
 
 cat > "$SANDBOX/failing-deliver" <<EOF
 #!/bin/sh

@@ -89,14 +89,16 @@ change reports, leaving `--max-fires 1` available for the terminal report.
 All lifecycle classes (`started`, `terminal`, `deadline`, `health`, `watch-removed`,
 and `exhausted`) bypass `--report-on` and `--report-transitions`. A registration
 delivery failure warns with the backend's stderr and records `undelivered`.
-Transient failures leave the watch active and retry delivery on subsequent
-sweeps (bounded at 10 consecutive failed sweeps before marking `unroutable`);
-an unroutable recipient (`Agent not found`, `ambiguous agent`, or
-`agent is archived`) marks it `unroutable` immediately. While a watch is
-`undelivered` or `unroutable`, it keeps probing on each sweep and recording
-state changes locally (updating `undelivered` to the latest pending report) so a
-terminal state is never lost; only delivery is parked when `unroutable`, until
-`poke` re-sends the latest pending report.
+Transient or unclassified failures keep the watch in `delivery-failed` and
+retry with backoff until the watch deadline (every sweep for the first 10, then
+every 10th sweep); `unroutable` is reserved for a confirmed absent, ambiguous,
+or archived recipient (`Agent not found`, `ambiguous agent`, or
+`agent is archived`). While `undelivered` or `unroutable`, sweeps keep probing
+and recording state changes locally; only the latest pending report is kept
+(intermediate transitions may be dropped, while the terminal report is kept),
+and delivery stays parked when `unroutable` until `poke` re-sends it. Delivery
+is best-effort: a `paseo send` that times out after Paseo already queued the
+message can deliver twice.
 
 Removing a watch that already reported stays silent; terminal, expired, and
 parked watches have already reported. `reap` stays silent because it removes

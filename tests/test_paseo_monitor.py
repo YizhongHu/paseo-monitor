@@ -823,7 +823,9 @@ class DeliveryLifecycleTests(unittest.TestCase):
         os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                watch_id, _ = self._register(report_to="gone")
+                watch_id, _ = self._register(
+                    report_to="gone", labels="note=class=terminal",
+                )
         finally:
             if old_path is None:
                 os.environ.pop("PATH", None)
@@ -831,14 +833,15 @@ class DeliveryLifecycleTests(unittest.TestCase):
                 os.environ["PATH"] = old_path
         directory = self._due(watch_id)
         self.assertEqual((directory / "state").read_text().strip(), "unroutable")
-        self.assertIn("class=started", (directory / "undelivered").read_text())
+        self.assertEqual((directory / "undelivered_class").read_text().strip(), "started")
+        self.assertIn("labels=note=class=terminal", (directory / "undelivered").read_text())
 
         calls.write_text("")
         self.mode.write_text("DONE\n")
         PM.pm_sweep_watch(directory, self.config)
         self.assertEqual((directory / "last").read_text().strip(), "DONE")
         self.assertEqual((directory / "state").read_text().strip(), "unroutable")
-        self.assertIn("class=terminal", (directory / "undelivered").read_text())
+        self.assertEqual((directory / "undelivered_class").read_text().strip(), "terminal")
         self.assertFalse(any(line.startswith("send ") for line in calls.read_text().splitlines()))
 
         send_mode_file.write_text("ok\n")
@@ -846,35 +849,83 @@ class DeliveryLifecycleTests(unittest.TestCase):
         self.assertEqual((directory / "state").read_text().strip(), "terminal")
         self.assertEqual((directory / "fires").read_text().strip(), "1")
         self.assertFalse((directory / "undelivered").exists())
+        self.assertFalse((directory / "undelivered_class").exists())
         self.assertTrue(any("class=terminal" in line for line in calls.read_text().splitlines()))
 
+        # Non-terminal started report with label containing class=terminal stays active after retry.
         self.mode.write_text("RUNNING\n")
         send_mode_file.write_text("fail\n")
         old_path = os.environ.get("PATH")
         os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
         try:
-            bounded_id, _ = self._register(no_start_report=True, report_to="agent-1")
+            label_id, _ = self._register(
+                report_to="agent-1", labels="note=class=terminal",
+            )
         finally:
             if old_path is None:
                 os.environ.pop("PATH", None)
             else:
                 os.environ["PATH"] = old_path
-        bounded_dir = self._due(bounded_id)
+        label_dir = self._due(label_id)
+        self.assertEqual((label_dir / "state").read_text().strip(), "active")
+        self.assertEqual((label_dir / "undelivered_class").read_text().strip(), "started")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(label_dir, self.config)
+        self.assertEqual((label_dir / "state").read_text().strip(), "delivery-failed")
+        send_mode_file.write_text("ok\n")
+        PM.pm_sweep_watch(label_dir, self.config)
+        self.assertEqual((label_dir / "state").read_text().strip(), "active")
+
+        # Unclassified send failures stay delivery-failed and retry on sweeps 1..10,
+        # then skip 11..19 and retry on sweep 20.
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            backoff_id, _ = self._register(no_start_report=True, report_to="agent-1")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        backoff_dir = self._due(backoff_id)
         self.mode.write_text("DONE\n")
         with contextlib.redirect_stderr(io.StringIO()):
-            PM.pm_sweep_watch(bounded_dir, self.config)
-        self.assertEqual((bounded_dir / "state").read_text().strip(), "delivery-failed")
-        for _ in range(PM.DELIVERY_MAX_RETRIES - 1):
+            PM.pm_sweep_watch(backoff_dir, self.config)
+        self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+
+        calls.write_text("")
+        for _ in range(10):
             with contextlib.redirect_stderr(io.StringIO()):
-                PM.pm_sweep_watch(bounded_dir, self.config)
-            self.assertEqual((bounded_dir / "state").read_text().strip(), "delivery-failed")
+                PM.pm_sweep_watch(backoff_dir, self.config)
+            self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            10,
+        )
+
+        calls.write_text("")
+        for _ in range(9):
+            with contextlib.redirect_stderr(io.StringIO()):
+                PM.pm_sweep_watch(backoff_dir, self.config)
+            self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            0,
+        )
+
         with contextlib.redirect_stderr(io.StringIO()):
-            PM.pm_sweep_watch(bounded_dir, self.config)
-        self.assertEqual((bounded_dir / "state").read_text().strip(), "unroutable")
-        self.assertIn("DELIVERY-UNROUTABLE", (bounded_dir / "log").read_text())
+            PM.pm_sweep_watch(backoff_dir, self.config)
+        self.assertEqual((backoff_dir / "state").read_text().strip(), "delivery-failed")
+        self.assertEqual(
+            sum(1 for line in calls.read_text().splitlines() if line.startswith("send ")),
+            1,
+        )
+
         send_mode_file.write_text("ok\n")
-        PM._cli_poke([bounded_id], self.config)
-        self.assertEqual((bounded_dir / "state").read_text().strip(), "terminal")
+        PM._cli_poke([backoff_id], self.config)
+        self.assertEqual((backoff_dir / "state").read_text().strip(), "terminal")
 
     def test_native_paseo_unroutable_ambiguous_and_daemon_failure(self):
         ls_rc_file = Path(self.temp.name) / "ls-rc"
