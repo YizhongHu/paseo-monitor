@@ -17,13 +17,15 @@ and interpreter resolver remain POSIX `sh` transition tooling.
 The CLI observes and records without requiring a delivery backend.
 When `--report-to` is set (explicitly or via `$PASEO_AGENT_ID`), delivery
 defaults to Paseo's native queue via `paseo send --behavior queue --no-wait`.
-Agent IDs, ID prefixes, and unique agent names in `--report-to` resolve via
-`paseo ls --json` at delivery time. Pass `--deliver none` (or `--report-to ""`)
+Agent IDs, ID prefixes, and unique live agent names in `--report-to` resolve
+via `paseo ls --json` at delivery time (skipping archived agents; values
+starting with `-` are rejected). Pass `--deliver none` (or `--report-to ""`)
 to record locally without delivery; with no backend, registration and `status`
 explicitly say `delivery=none-configured` and reports remain in the local watch
 log only. `--deliver <command>` pipes reports to an arbitrary executable; the
 deprecated `--deliver paseo-queue` flag warns and aliases to native `paseo`
-delivery. Terminal transitions are reported by default;
+delivery, while existing pre-upgrade specs on disk with `deliver_mode=queue`
+retain the legacy `paseo-queue` runtime path. Terminal transitions are reported by default;
 `--report-transitions` opts into intermediate changes, and `--report-on`
 narrows them to selected tokens. At registration, once the synchronous probe
 succeeds, it emits a `class=started` report by default for a non-terminal first
@@ -38,10 +40,15 @@ Terminal, health, deadline, cancellation, and exhaustion reports bypass
 `--report-on` and `--report-transitions`; intermediate transitions remain
 opt-in. If the delivery backend refuses the registration report, the
 watch remains active, warns with the backend's stderr, records `undelivered`,
-and retries on the next sweep. A native Paseo delivery that fails with
-`Agent not found` or `ambiguous agent` (or a legacy queue exit 2 with
-`no agent matches`) is instead marked `unroutable`: sweeping stops until the
-recipient is fixed and `poke <id>` explicitly retries the preserved report.
+and retries on the next sweep (for up to 10 consecutive failed retry sweeps on
+unclassified failures before marking `unroutable`). A native Paseo delivery
+that fails with `Agent not found`, `ambiguous agent`, or `agent is archived`
+(or a legacy queue exit 2 with `no agent matches`) is immediately marked
+`unroutable`. While a watch is `undelivered` or `unroutable`, it keeps probing
+on each sweep and recording state changes locally (updating `undelivered` to the
+latest pending report) so a terminal state is never lost; only delivery is
+parked when `unroutable`, until the recipient is fixed and `poke <id>`
+re-sends the latest pending report.
 
 `rm <id>` or `rm --all` reports `class=watch-removed` for every nonterminal,
 nonexpired, nonparked watch, even when it has already delivered intermediate

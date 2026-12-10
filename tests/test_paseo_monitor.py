@@ -722,7 +722,8 @@ class DeliveryLifecycleTests(unittest.TestCase):
             "paseo",
             "printf '%%s\\n' \"$*\" >> '%s'\n"
             "case \"$1\" in\n"
-            "  ls) printf '[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"alpha\"}]\\n' ;;\n"
+            "  ls) printf '[null,42,{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"alpha\",\"archivedAt\":null},"
+            "{\"id\":\"11111111-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"name\":\"alpha\",\"archived\":true,\"archivedAt\":\"2026-08-27T00:00:00Z\"}]\\n' ;;\n"
             "  send) exit 0 ;;\n"
             "  *) exit 2 ;;\n"
             "esac" % calls,
@@ -731,26 +732,149 @@ class DeliveryLifecycleTests(unittest.TestCase):
         os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
         try:
             watch_id, _ = self._register(no_start_report=True, report_to="alpha")
+            prefix_id, _ = self._register(no_start_report=True, report_to="11111111")
         finally:
             if old_path is None:
                 os.environ.pop("PATH", None)
             else:
                 os.environ["PATH"] = old_path
         directory = self._due(watch_id)
+        prefix_dir = self._due(prefix_id)
         spec = PM.read_spec(directory / "spec")
         self.assertEqual(spec.get("deliver"), str(paseo))
         self.assertEqual(spec.get("deliver_mode"), "paseo")
         self.mode.write_text("DONE\n")
         PM.pm_sweep_watch(directory, self.config)
+        PM.pm_sweep_watch(prefix_dir, self.config)
         self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertEqual((prefix_dir / "state").read_text().strip(), "terminal")
         recorded = calls.read_text().splitlines()
-        self.assertEqual(recorded[0], "ls --json")
-        self.assertTrue(
-            recorded[1].startswith(
-                "send --behavior queue --no-wait 11111111-1111-1111-1111-111111111111 MONITOR REPORT"
-            ),
-            recorded[1],
+        self.assertIn("ls --json", recorded)
+        send_lines = [line for line in recorded if line.startswith("send ")]
+        self.assertEqual(len(send_lines), 2)
+        for line in send_lines:
+            self.assertTrue(
+                line.startswith(
+                    "send --behavior queue --no-wait 11111111-1111-1111-1111-111111111111 MONITOR REPORT"
+                ),
+                line,
+            )
+
+    def test_bad_paseo_ls_output_and_flag_injection(self):
+        calls = Path(self.temp.name) / "badls-calls"
+        ls_body_file = Path(self.temp.name) / "ls-body"
+        ls_body_file.write_text("{malformed\n")
+        self._script(
+            "paseo",
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "case \"$1\" in\n"
+            "  ls) cat '%s' ;;\n"
+            "  send) exit 0 ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac" % (calls, ls_body_file),
         )
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            with self.assertRaises(ValueError):
+                self._register(no_start_report=True, report_to="--json")
+            watch_id, _ = self._register(no_start_report=True, report_to="alpha")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        directory = self._due(watch_id)
+        self.mode.write_text("DONE\n")
+        for bad_payload in ("{malformed\n", "{}\n", "123\n", "\"string\"\n"):
+            ls_body_file.write_text(bad_payload)
+            with contextlib.redirect_stderr(io.StringIO()):
+                PM.pm_sweep_watch(directory, self.config)
+            self.assertEqual((directory / "state").read_text().strip(), "delivery-failed")
+            self.assertTrue((directory / "undelivered").is_file())
+        self.assertFalse(any(line.startswith("send ") for line in calls.read_text().splitlines()))
+
+        ls_body_file.write_text('{"agents":[{"id":"11111111-1111-1111-1111-111111111111","name":"alpha"}]}\n')
+        PM.pm_sweep_watch(directory, self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertFalse((directory / "undelivered").exists())
+
+    def test_terminal_reached_while_unroutable_and_bounded_retries(self):
+        calls = Path(self.temp.name) / "unroutable-probe-calls"
+        send_mode_file = Path(self.temp.name) / "send-mode"
+        send_mode_file.write_text("unroutable\n")
+        self._script(
+            "paseo",
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "case \"$1\" in\n"
+            "  ls) printf '[]\\n' ;;\n"
+            "  send)\n"
+            "    mode=$(cat '%s')\n"
+            "    if [ \"$mode\" = unroutable ]; then\n"
+            "      printf 'Error: Failed to send message: Agent not found: %%s\\n' \"$6\" >&2; exit 1;\n"
+            "    elif [ \"$mode\" = fail ]; then\n"
+            "      printf 'unclassified send error\\n' >&2; exit 1;\n"
+            "    fi\n"
+            "    exit 0 ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac" % (calls, send_mode_file),
+        )
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                watch_id, _ = self._register(report_to="gone")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        directory = self._due(watch_id)
+        self.assertEqual((directory / "state").read_text().strip(), "unroutable")
+        self.assertIn("class=started", (directory / "undelivered").read_text())
+
+        calls.write_text("")
+        self.mode.write_text("DONE\n")
+        PM.pm_sweep_watch(directory, self.config)
+        self.assertEqual((directory / "last").read_text().strip(), "DONE")
+        self.assertEqual((directory / "state").read_text().strip(), "unroutable")
+        self.assertIn("class=terminal", (directory / "undelivered").read_text())
+        self.assertFalse(any(line.startswith("send ") for line in calls.read_text().splitlines()))
+
+        send_mode_file.write_text("ok\n")
+        PM._cli_poke([watch_id], self.config)
+        self.assertEqual((directory / "state").read_text().strip(), "terminal")
+        self.assertEqual((directory / "fires").read_text().strip(), "1")
+        self.assertFalse((directory / "undelivered").exists())
+        self.assertTrue(any("class=terminal" in line for line in calls.read_text().splitlines()))
+
+        self.mode.write_text("RUNNING\n")
+        send_mode_file.write_text("fail\n")
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.bin) + os.pathsep + "/usr/bin:/bin"
+        try:
+            bounded_id, _ = self._register(no_start_report=True, report_to="agent-1")
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        bounded_dir = self._due(bounded_id)
+        self.mode.write_text("DONE\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(bounded_dir, self.config)
+        self.assertEqual((bounded_dir / "state").read_text().strip(), "delivery-failed")
+        for _ in range(PM.DELIVERY_MAX_RETRIES - 1):
+            with contextlib.redirect_stderr(io.StringIO()):
+                PM.pm_sweep_watch(bounded_dir, self.config)
+            self.assertEqual((bounded_dir / "state").read_text().strip(), "delivery-failed")
+        with contextlib.redirect_stderr(io.StringIO()):
+            PM.pm_sweep_watch(bounded_dir, self.config)
+        self.assertEqual((bounded_dir / "state").read_text().strip(), "unroutable")
+        self.assertIn("DELIVERY-UNROUTABLE", (bounded_dir / "log").read_text())
+        send_mode_file.write_text("ok\n")
+        PM._cli_poke([bounded_id], self.config)
+        self.assertEqual((bounded_dir / "state").read_text().strip(), "terminal")
 
     def test_native_paseo_unroutable_ambiguous_and_daemon_failure(self):
         ls_rc_file = Path(self.temp.name) / "ls-rc"

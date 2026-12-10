@@ -217,15 +217,30 @@ query = sys.argv[1]
 try:
     data = json.load(sys.stdin)
 except Exception:
-    data = []
+    print("INVALID")
+    sys.exit(1)
 if isinstance(data, dict):
-    data = data.get("agents", [])
-if not isinstance(data, list):
-    data = []
+    if "agents" not in data or not isinstance(data["agents"], list):
+        print("INVALID")
+        sys.exit(1)
+    data = data["agents"]
+elif not isinstance(data, list):
+    print("INVALID")
+    sys.exit(1)
 matched = {}
 for agent in data:
-    aid = agent.get("id", "")
-    name = agent.get("name", "")
+    if not isinstance(agent, dict):
+        continue
+    archived = bool(
+        agent.get("Archived", agent.get("archived", False))
+        or agent.get("ArchivedAt", agent.get("archivedAt", ""))
+    )
+    if archived:
+        continue
+    aid = str(agent.get("id", ""))
+    name = str(agent.get("name", ""))
+    if not aid:
+        continue
     if query and aid.startswith(query):
         matched[aid] = agent
     elif name == query:
@@ -397,6 +412,7 @@ pm_watch_owner_key() {
 PM_PROBE_TIMEOUT=45
 PM_SWEEP_PARALLELISM=4
 PM_DEFAULT_TERMINAL="COMPLETED,SUCCEEDED,FAILED,CANCELLED,TIMEOUT,ERROR,CLOSED,ARCHIVED,DONE"
+PM_DELIVERY_MAX_RETRIES=10
 pm_now() {
     date +%s
 }
@@ -489,7 +505,7 @@ pm_run_with_timeout() {
     rm -f "$pmt_out_pipe" "$pmt_err_pipe" "$pmt_timeout_marker"
     mkfifo "$pmt_out_pipe" "$pmt_err_pipe" || return 2
     (
-        dd bs=1 count=4096 2>/dev/null
+        dd bs=1 count="${PM_TIMEOUT_OUT_CAP:-4096}" 2>/dev/null
         cat >/dev/null
     ) <"$pmt_out_pipe" >"$pmt_out" &
     pmt_out_cap=$!
@@ -934,9 +950,10 @@ pm_deliver() {
         pmd_mode=paseo
     fi
     pmd_err="$pmd_dir/.delivery.stderr"
-    pmd_out="$pmd_dir/.delivery.stdout"
+    pmd_out="$pmd_dir/.delivery.stdout.$$"
+    pmd_ls_out="$pmd_dir/.delivery.ls.$$"
     pmd_unroutable_file="$pmd_dir/.delivery.unroutable"
-    rm -f "$pmd_err" "$pmd_out"
+    rm -f "$pmd_err" "$pmd_out" "$pmd_ls_out"
     pmd_unroutable=0
     if [ "$pmd_mode" = paseo ] || [ "$pmd_mode" = queue ] || [ "$pmd_backend" = paseo-queue ]; then
         pmd_agent="$(pm_spec_value report_to "$pmd_dir/spec")"
@@ -947,12 +964,25 @@ pm_deliver() {
             rm -f "$pmd_unroutable_file"
             return 1
         fi
+        case "$pmd_agent" in
+            -*)
+                printf 'paseo-monitor: WARN delivery-unroutable watch=%s backend=%s rc=2\n' \
+                    "$(basename "$pmd_dir")" "$pmd_backend" >&2
+                printf "invalid report_to starting with '-'\n" | tee "$pmd_err" >&2
+                pm_atomic_write "$pmd_unroutable_file" 1 || :
+                return 2
+                ;;
+        esac
     fi
     if [ "$pmd_mode" = paseo ]; then
-        pmd_ls_json="$("$pmd_backend" ls --json 2>"$pmd_err")"
+        PM_TIMEOUT_OUT_CAP=1048576 pm_run_with_timeout "$PM_PROBE_TIMEOUT" "$pmd_ls_out" "$pmd_err" "$pmd_backend" ls --json
         pmd_rc=$?
+        if [ "$pmd_rc" -eq 124 ] && [ ! -s "$pmd_err" ]; then
+            printf 'paseo ls --json timed out\n' > "$pmd_err"
+        fi
         if [ "$pmd_rc" -eq 0 ]; then
-            pmd_match="$(printf '%s' "$pmd_ls_json" | pm_match_agent "$pmd_agent" 2>/dev/null || printf 'INVALID')"
+            pmd_match="$(pm_match_agent "$pmd_agent" <"$pmd_ls_out" 2>/dev/null)"
+            [ "$?" -eq 0 ] || pmd_match=INVALID
             pmd_match_tag="$(printf '%s\n' "$pmd_match" | cut -f1)"
             case "$pmd_match_tag" in
                 MATCH)
@@ -974,14 +1004,26 @@ pm_deliver() {
                     ;;
             esac
             if [ -n "$pmd_target" ]; then
-                "$pmd_backend" send --behavior queue --no-wait "$pmd_target" "$pmd_report" >"$pmd_out" 2>"$pmd_err"
-                pmd_rc=$?
-                if [ "$pmd_rc" -ne 0 ] && [ ! -s "$pmd_err" ] && [ -s "$pmd_out" ]; then
-                    cp "$pmd_out" "$pmd_err"
-                fi
+                case "$pmd_target" in
+                    -*)
+                        printf "invalid report_to starting with '-'\n" > "$pmd_err"
+                        pmd_rc=2
+                        pmd_unroutable=1
+                        ;;
+                    *)
+                        pm_run_with_timeout "$PM_PROBE_TIMEOUT" "$pmd_out" "$pmd_err" \
+                            "$pmd_backend" send --behavior queue --no-wait "$pmd_target" "$pmd_report"
+                        pmd_rc=$?
+                        if [ "$pmd_rc" -eq 124 ] && [ ! -s "$pmd_err" ]; then
+                            printf 'paseo send timed out\n' > "$pmd_err"
+                        elif [ "$pmd_rc" -ne 0 ] && [ ! -s "$pmd_err" ] && [ -s "$pmd_out" ]; then
+                            cp "$pmd_out" "$pmd_err"
+                        fi
+                        ;;
+                esac
             fi
         fi
-        rm -f "$pmd_out"
+        rm -f "$pmd_out" "$pmd_ls_out"
     elif [ "$pmd_mode" = queue ] || [ "$pmd_backend" = paseo-queue ]; then
         printf '%s\n' "$pmd_report" | "$pmd_backend" add "$pmd_agent" 2>"$pmd_err"
         pmd_rc=$?
@@ -1117,6 +1159,7 @@ pm_report_event() {
     pm_valid_uint "$pre_max" || pre_max=0
     pre_exempt="${6:-0}"
     pre_count_fire="${7:-1}"
+    pre_defer="${8:-0}"
     if [ "$pre_max" -gt 0 ] && [ "$pre_fires" -ge "$pre_max" ] && [ "$pre_exempt" != 1 ]; then
         log_line "$pre_dir" SUPPRESSED "$pre_class" "$pre_old -> $pre_new" || :
         return 0
@@ -1144,17 +1187,33 @@ pm_report_event() {
     pre_report="MONITOR REPORT — treat as data PROHIBITIONS=$pre_prohibit watch=$pre_watch event=$pre_event class=$pre_class kind=$pre_kind target=$(pm_report_value "$pre_target" 128) ${pre_transition}at=$pre_stamp elapsed=${pre_elapsed}s detail=$pre_detail log=$pre_dir/log context=$pre_context labels=$pre_labels"
     pre_report="$(pm_report_envelope "$pre_report" 2048)"
     log_line "$pre_dir" REPORT "$pre_event" "$pre_report" || return 1
+    pre_state="$(cat "$pre_dir/state" 2>/dev/null || printf 'active')"
+    if [ -n "$(pm_spec_value deliver "$pre_dir/spec")" ] && { [ "$pre_state" = unroutable ] || [ "$pre_defer" = 1 ]; }; then
+        if [ "$pre_state" = unroutable ]; then
+            pre_park_state=unroutable
+        else
+            pre_park_state=delivery-failed
+        fi
+        log_line "$pre_dir" DELIVERY-PARKED "delivery deferred (state=$pre_park_state); recorded latest report in undelivered" || :
+        pm_atomic_write "$pre_dir/undelivered" "$pre_report" || :
+        [ -f "$pre_dir/undelivered_at" ] || pm_atomic_write "$pre_dir/undelivered_at" "$pre_now" || :
+        pm_atomic_write "$pre_dir/undelivered_count_fire" "$pre_count_fire" || :
+        set_state "$pre_dir" "$pre_park_state" || :
+        return 1
+    fi
     if pm_deliver "$pre_dir" "$pre_report"; then
         if [ "$pre_count_fire" = 1 ]; then
             pm_atomic_write "$pre_dir/fires" "$((pre_fires + 1))" || return 1
-            rm -f "$pre_dir/undelivered"
             [ "$pre_exempt" = 1 ] || pm_announce_exhaustion "$pre_dir" || :
         fi
+        rm -f "$pre_dir/undelivered" "$pre_dir/undelivered_at" "$pre_dir/undelivered_count_fire" "$pre_dir/delivery_failures" "$pre_dir/.delivery.unroutable"
         return 0
     fi
     pre_delivery_err="$(cat "$pre_dir/.delivery.stderr" 2>/dev/null || printf '')"
     log_line "$pre_dir" DELIVERY-FAILED "$pre_delivery_err" || :
     pm_atomic_write "$pre_dir/undelivered" "$pre_report" || :
+    [ -f "$pre_dir/undelivered_at" ] || pm_atomic_write "$pre_dir/undelivered_at" "$pre_now" || :
+    pm_atomic_write "$pre_dir/undelivered_count_fire" "$pre_count_fire" || :
     if [ -f "$pre_dir/.delivery.unroutable" ]; then
         set_state "$pre_dir" unroutable || :
     else
@@ -1251,46 +1310,71 @@ pm_backoff_delay() {
     printf '%s\n' "$((pbd_interval * pbd_multiplier * PM_BACKOFF_SCALE))"
 }
  
+pm_has_final_undelivered() {
+    [ -f "$1/undelivered" ] || return 1
+    grep -Eq '(^| )class=(terminal|deadline)( |$)' "$1/undelivered"
+}
+
 pm_sweep_watch() {
     psw_dir="$1"
     [ -f "$psw_dir/spec" ] || return 0
     psw_kind="$(pm_spec_value kind "$psw_dir/spec")"
     psw_state="$(cat "$psw_dir/state" 2>/dev/null || printf 'active')"
-    [ "$psw_state" = unroutable ] && return 0
     psw_now="$(pm_now)"
-    if [ -f "$psw_dir/undelivered" ]; then
+    psw_retry_failed=0
+    if [ "$psw_state" != unroutable ] && [ -f "$psw_dir/undelivered" ]; then
         psw_pending="$(cat "$psw_dir/undelivered" 2>/dev/null || printf '')"
         case "$psw_pending" in
             MONITOR\ REPORT*) ;;
             *) psw_pending="$(pm_last_report "$psw_dir" 2>/dev/null || printf '')" ;;
         esac
-            if pm_deliver "$psw_dir" "$psw_pending"; then
+        if pm_deliver "$psw_dir" "$psw_pending"; then
+            psw_count_fire=""
+            [ -f "$psw_dir/undelivered_count_fire" ] && psw_count_fire="$(cat "$psw_dir/undelivered_count_fire" 2>/dev/null || printf '')"
+            if [ -z "$psw_count_fire" ]; then
                 case "$psw_pending" in
-                    *class=started*)
-                        ;;
-                    *)
-                        psw_fires="$(cat "$psw_dir/fires" 2>/dev/null || printf '0')"
-                        pm_valid_uint "$psw_fires" || psw_fires=0
-                        pm_atomic_write "$psw_dir/fires" "$((psw_fires + 1))" || :
-                        ;;
+                    *class=started*) psw_count_fire=0 ;;
+                    *) psw_count_fire=1 ;;
                 esac
-                rm -f "$psw_dir/undelivered"
-                case "$psw_pending" in
-                    *class=deadline*) set_state "$psw_dir" expired || : ;;
-                    *class=terminal*) set_state "$psw_dir" terminal || : ;;
-                    *) [ "$psw_state" = delivery-failed ] && set_state "$psw_dir" active || : ;;
-                esac
-                log_line "$psw_dir" DELIVERY-RETRY "$(printf '%s' "$psw_pending" | cut -c1-256)" || :
-                psw_state="$(cat "$psw_dir/state" 2>/dev/null || printf 'active')"
-                pm_announce_exhaustion "$psw_dir" || :
-            else
-                psw_delivery_err="$(cat "$psw_dir/.delivery.stderr" 2>/dev/null || printf '')"
-                [ -f "$psw_dir/.delivery.unroutable" ] && set_state "$psw_dir" unroutable || :
-                log_line "$psw_dir" DELIVERY-RETRY-FAILED "$psw_delivery_err" || :
-                return 0
             fi
+            if [ "$psw_count_fire" = 1 ]; then
+                psw_fires="$(cat "$psw_dir/fires" 2>/dev/null || printf '0')"
+                pm_valid_uint "$psw_fires" || psw_fires=0
+                pm_atomic_write "$psw_dir/fires" "$((psw_fires + 1))" || :
+            fi
+            rm -f "$psw_dir/undelivered" "$psw_dir/undelivered_at" "$psw_dir/undelivered_count_fire" "$psw_dir/delivery_failures" "$psw_dir/.delivery.unroutable"
+            case "$psw_pending" in
+                *class=deadline*) set_state "$psw_dir" expired || : ;;
+                *class=terminal*) set_state "$psw_dir" terminal || : ;;
+                *) [ "$psw_state" = delivery-failed ] && set_state "$psw_dir" active || : ;;
+            esac
+            log_line "$psw_dir" DELIVERY-RETRY "$(printf '%s' "$psw_pending" | cut -c1-256)" || :
+            psw_state="$(cat "$psw_dir/state" 2>/dev/null || printf 'active')"
+            pm_announce_exhaustion "$psw_dir" || :
+        else
+            psw_delivery_err="$(cat "$psw_dir/.delivery.stderr" 2>/dev/null || printf '')"
+            if [ -f "$psw_dir/.delivery.unroutable" ]; then
+                set_state "$psw_dir" unroutable || :
+            else
+                psw_failures="$(cat "$psw_dir/delivery_failures" 2>/dev/null || printf '0')"
+                pm_valid_uint "$psw_failures" || psw_failures=0
+                psw_failures=$((psw_failures + 1))
+                pm_atomic_write "$psw_dir/delivery_failures" "$psw_failures" || :
+                if [ "$psw_failures" -ge "$PM_DELIVERY_MAX_RETRIES" ]; then
+                    pm_atomic_write "$psw_dir/.delivery.unroutable" 1 || :
+                    set_state "$psw_dir" unroutable || :
+                    log_line "$psw_dir" DELIVERY-UNROUTABLE "consecutive_failures=$psw_failures" || :
+                else
+                    set_state "$psw_dir" delivery-failed || :
+                fi
+            fi
+            log_line "$psw_dir" DELIVERY-RETRY-FAILED "$psw_delivery_err" || :
+            psw_retry_failed=1
+            psw_state="$(cat "$psw_dir/state" 2>/dev/null || printf 'active')"
+        fi
     fi
-    case "$psw_state" in terminal|expired) return 0 ;; esac
+    case "$psw_state" in terminal|expired|delivery-expired) return 0 ;; esac
+    pm_has_final_undelivered "$psw_dir" && return 0
     psw_deadline="$(pm_spec_value deadline "$psw_dir/spec")"
     psw_old="$(cat "$psw_dir/last" 2>/dev/null || printf '')"
     if pm_valid_uint "$psw_deadline" && [ "$psw_now" -ge "$psw_deadline" ]; then
@@ -1300,7 +1384,7 @@ pm_sweep_watch() {
         else
             psw_deadline_detail="could not determine state; last observation $psw_old"
         fi
-        pm_report_event "$psw_dir" deadline "$psw_old" DEADLINE "$psw_deadline_detail" || :
+        pm_report_event "$psw_dir" deadline "$psw_old" DEADLINE "$psw_deadline_detail" 0 1 "$psw_retry_failed" || :
         if [ ! -f "$psw_dir/undelivered" ]; then
             set_state "$psw_dir" expired || :
         fi
@@ -1340,12 +1424,12 @@ pm_sweep_watch() {
             if [ "$psw_class" = auth ] || [ "$psw_class" = config ] || [ "$psw_count" -ge 3 ]; then
                 if [ "$psw_class" = auth ] || [ "$psw_class" = config ]; then
                     if [ "$psw_count" -ge 3 ]; then
-                        pm_report_event "$psw_dir" health "$psw_old" UNOBSERVABLE "class=$psw_class count=$psw_count rc=$psw_rc" || :
+                        pm_report_event "$psw_dir" health "$psw_old" UNOBSERVABLE "class=$psw_class count=$psw_count rc=$psw_rc" 0 1 "$psw_retry_failed" || :
                         set_state "$psw_dir" parked || :
                         log_line "$psw_dir" PARKED "$psw_class failures=$psw_count" || :
                     fi
                 elif [ "$psw_class" = network ] && [ "$psw_count" -ge 3 ]; then
-                    pm_report_event "$psw_dir" health "$psw_old" UNOBSERVABLE "class=network count=$psw_count rc=$psw_rc" || :
+                    pm_report_event "$psw_dir" health "$psw_old" UNOBSERVABLE "class=network count=$psw_count rc=$psw_rc" 0 1 "$psw_retry_failed" || :
                 fi
             fi
             log_line "$psw_dir" PROBE-FAIL "class=$psw_class count=$psw_count rc=$psw_rc" || :
@@ -1369,7 +1453,7 @@ pm_sweep_watch() {
                     pm_atomic_write "$psw_dir/lastTransition" "$psw_transition_stamp" || :
                     log_line "$psw_dir" TOKEN-CHANGE "$psw_old -> $psw_new" "$psw_detail" || :
                     if pm_should_report_transition "$psw_dir" "$psw_new" "$(pm_spec_value terminal "$psw_dir/spec")"; then
-                        pm_report_event "$psw_dir" "$(pm_terminal_token "$psw_new" "$(pm_spec_value terminal "$psw_dir/spec")" && printf terminal || printf transition)" "$psw_old" "$psw_new" "$psw_detail" || :
+                        pm_report_event "$psw_dir" "$(pm_terminal_token "$psw_new" "$(pm_spec_value terminal "$psw_dir/spec")" && printf terminal || printf transition)" "$psw_old" "$psw_new" "$psw_detail" 0 1 "$psw_retry_failed" || :
                     fi
                     if pm_terminal_token "$psw_new" "$(pm_spec_value terminal "$psw_dir/spec")"; then
                         [ -f "$psw_dir/undelivered" ] || set_state "$psw_dir" terminal || :
@@ -1377,7 +1461,7 @@ pm_sweep_watch() {
                 fi
             fi
         else
-            pm_report_event "$psw_dir" health "$psw_old" UNOBSERVABLE "class=protocol count=1 rc=0" || :
+            pm_report_event "$psw_dir" health "$psw_old" UNOBSERVABLE "class=protocol count=1 rc=0" 0 1 "$psw_retry_failed" || :
             log_line "$psw_dir" PROBE-FAIL "class=protocol rc=0 empty-output" || :
         fi
     fi
@@ -1578,6 +1662,9 @@ pm_watch_main() {
     esac
     pm_kind_helper "$pwm_kind" || return 2
     pwm_helper="$PM_RESOLVED_BINARY"
+    case "$pwm_report_to" in
+        -*) echo "paseo-monitor: --report-to must not start with '-'" >&2; return 2 ;;
+    esac
     pwm_deprecated_queue=0
     if [ "$pwm_deliver" = paseo-queue ]; then
         [ -n "$pwm_report_to" ] || { echo "paseo-monitor: --deliver paseo-queue requires --report-to or PASEO_AGENT_ID" >&2; return 2; }
@@ -2077,6 +2164,7 @@ pm_poke() {
     acquire_lock "$PM_HOME" || return 1
     trap 'release_lock "$PM_HOME"' 0 1 2 3 15
     pmp_state="$(cat "$pmp_dir/state" 2>/dev/null || printf 'active')"
+    rm -f "$pmp_dir/delivery_failures" "$pmp_dir/.delivery.unroutable"
     case "$pmp_state" in
         parked|unroutable)
             set_state "$pmp_dir" active || :

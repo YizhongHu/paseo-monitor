@@ -8,7 +8,7 @@ case "${1:-}" in
             printf '%s\n' "${MOCK_LS_ERR:-daemon unreachable}" >&2
             exit "${MOCK_LS_RC}"
         fi
-        [ -s "$MOCK_DIR/agents.json" ] && cat "$MOCK_DIR/agents.json" || printf '[]\n'
+        [ -s "$MOCK_DIR/agents.json" ] && cat "$MOCK_DIR/agents.json" || printf '[{"id":"00000000-0000-0000-0000-000000000000","name":"archived-default","archived":true,"archivedAt":"2026-08-01T00:00:00Z"}]\n'
         ;;
     inspect)
         [ "${3:-}" = "--json" ] || exit 2

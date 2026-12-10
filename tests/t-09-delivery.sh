@@ -68,9 +68,9 @@ assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait agent-1
 assert_grep "$MOCK_DIR/send.log" 'MONITOR REPORT' "native paseo envelope"
 assert_eq "$(cat "$PM_HOME/watches/$queue_id/fires")" 1 "native paseo fire"
 
-# Agent names in --report-to resolve to canonical IDs via paseo ls --json.
+# Agent names and prefixes in --report-to resolve to live canonical IDs, ignoring archived and non-dict entries.
 cat > "$MOCK_DIR/agents.json" <<'EOF'
-[{"id":"11111111-1111-1111-1111-111111111111","name":"alpha"}]
+[null,42,{"id":"11111111-1111-1111-1111-111111111111","name":"alpha","archivedAt":null},{"id":"11111111-aaaa-aaaa-aaaa-aaaaaaaaaaaa","name":"alpha","archived":true,"archivedAt":"2026-08-27T00:00:00Z"}]
 EOF
 : > "$MOCK_DIR/calls.log"
 : > "$MOCK_DIR/send.log"
@@ -81,7 +81,34 @@ printf 'DONE\n' > "$SANDBOX/mode"
 $PMT_BIN _sweep || fail "named recipient sweep failed"
 assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait 11111111-1111-1111-1111-111111111111 MONITOR REPORT' "resolved recipient id"
 assert_eq "$(cat "$PM_HOME/watches/$named_id/fires")" 1 "named recipient fire"
+
+# Malformed or wrong-schema paseo ls JSON records undelivered without invoking paseo send.
+printf '{not-json\n' > "$MOCK_DIR/agents.json"
+: > "$MOCK_DIR/calls.log"
+printf 'RUNNING\n' > "$SANDBOX/mode"
+badls_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'bad ls json' --terminal DONE --no-start-report --report-to alpha --deadline +300)" || fail "bad ls registration failed"
+badls_id=$(printf '%s\n' "$badls_registration" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+badls_dir="$PM_HOME/watches/$badls_id"
+printf 'DONE\n' > "$SANDBOX/mode"
+$PMT_BIN _sweep 2>"$SANDBOX/badls.err" || true
+assert_eq "$(cat "$badls_dir/state")" delivery-failed "bad ls json keeps transient delivery-failed"
+[ -f "$badls_dir/undelivered" ] || fail "bad ls json missing undelivered"
+if grep -q 'paseo send' "$MOCK_DIR/calls.log"; then
+    fail "bad ls json still invoked paseo send"
+fi
+printf '{"unexpected":true}\n' > "$MOCK_DIR/agents.json"
+$PMT_BIN _sweep 2>>"$SANDBOX/badls.err" || true
+assert_eq "$(cat "$badls_dir/state")" delivery-failed "bad ls schema keeps transient delivery-failed"
+if grep -q 'paseo send' "$MOCK_DIR/calls.log"; then
+    fail "bad ls schema still invoked paseo send"
+fi
 : > "$MOCK_DIR/agents.json"
+
+# Leading '-' in --report-to is rejected to block flag injection.
+if $PMT_BIN watch --script "$SANDBOX/probe" --reason 'flag injection' --terminal DONE --report-to --json --deadline +300 2>"$SANDBOX/flaginj.err"; then
+    fail "leading dash in --report-to was accepted"
+fi
+assert_grep "$SANDBOX/flaginj.err" "must not start with '-'" "leading dash rejection"
 
 # Legacy --deliver paseo-queue is a deprecated alias of native delivery; --deliver none opts out.
 : > "$MOCK_DIR/calls.log"
@@ -126,6 +153,49 @@ fi
 $PMT_BIN poke "$unroutable_id" >/dev/null || fail "poke on unroutable watch failed"
 assert_eq "$(cat "$unroutable_dir/state")" terminal "poke recovers unroutable watch"
 [ ! -e "$unroutable_dir/undelivered" ] || fail "poke left undelivered flag"
+
+# While unroutable, sweeping continues probing locally and records terminal state for poke.
+printf 'RUNNING\n' > "$SANDBOX/mode"
+parked_probe_reg="$(MOCK_SEND_UNROUTABLE=1 $PMT_BIN watch --script "$SANDBOX/probe" --reason 'probe while unroutable' --terminal DONE --report-to missing-agent --deadline +300 2>"$SANDBOX/parked-reg.err")" || fail "parked-probe registration failed"
+parked_probe_id=$(printf '%s\n' "$parked_probe_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+parked_probe_dir="$PM_HOME/watches/$parked_probe_id"
+assert_eq "$(cat "$parked_probe_dir/state")" unroutable "started unroutable state"
+assert_grep "$parked_probe_dir/undelivered" 'class=started' "initial undelivered is started"
+: > "$MOCK_DIR/calls.log"
+: > "$MOCK_DIR/send.log"
+printf 'DONE\n' > "$SANDBOX/mode"
+$PMT_BIN _sweep || fail "sweep while unroutable failed"
+assert_eq "$(cat "$parked_probe_dir/last")" DONE "probe updated last token while unroutable"
+assert_eq "$(cat "$parked_probe_dir/state")" unroutable "state stays unroutable before poke"
+assert_grep "$parked_probe_dir/undelivered" 'class=terminal' "latest pending report is terminal"
+if grep -q 'paseo send' "$MOCK_DIR/calls.log"; then
+    fail "unroutable watch called paseo send before poke"
+fi
+$PMT_BIN poke "$parked_probe_id" >/dev/null || fail "poke after terminal while unroutable failed"
+assert_eq "$(cat "$parked_probe_dir/state")" terminal "poke sets terminal state"
+assert_eq "$(cat "$parked_probe_dir/fires")" 1 "poke counted terminal fire"
+assert_grep "$MOCK_DIR/send.log" 'class=terminal.*old=RUNNING new=DONE' "poke delivered terminal report"
+[ ! -e "$parked_probe_dir/undelivered" ] || fail "poke left terminal undelivered flag"
+
+# Unclassified send failures become unroutable after 10 consecutive failed sweeps.
+printf 'RUNNING\n' > "$SANDBOX/mode"
+bound_reg="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'bounded retry test' --terminal DONE --no-start-report --report-to agent-123 --deadline +300)" || fail "bounded retry registration failed"
+bound_id=$(printf '%s\n' "$bound_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+bound_dir="$PM_HOME/watches/$bound_id"
+printf 'DONE\n' > "$SANDBOX/mode"
+MOCK_SEND_RC=1 MOCK_SEND_ERR="transient unclassified error" $PMT_BIN _sweep 2>/dev/null || true
+assert_eq "$(cat "$bound_dir/state")" delivery-failed "initial unclassified failure state"
+sweep_i=1
+while [ "$sweep_i" -le 9 ]; do
+    MOCK_SEND_RC=1 MOCK_SEND_ERR="transient unclassified error" $PMT_BIN _sweep 2>/dev/null || true
+    assert_eq "$(cat "$bound_dir/state")" delivery-failed "unclassified failure sweep $sweep_i stays delivery-failed"
+    sweep_i=$((sweep_i + 1))
+done
+MOCK_SEND_RC=1 MOCK_SEND_ERR="transient unclassified error" $PMT_BIN _sweep 2>/dev/null || true
+assert_eq "$(cat "$bound_dir/state")" unroutable "10th failed sweep marks unroutable"
+assert_grep "$bound_dir/log" 'DELIVERY-UNROUTABLE consecutive_failures=10' "bounded retry log evidence"
+$PMT_BIN poke "$bound_id" >/dev/null || fail "poke after bounded unroutable failed"
+assert_eq "$(cat "$bound_dir/state")" terminal "poke recovers bounded unroutable"
 
 cat > "$SANDBOX/failing-deliver" <<EOF
 #!/bin/sh

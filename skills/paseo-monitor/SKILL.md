@@ -89,9 +89,14 @@ change reports, leaving `--max-fires 1` available for the terminal report.
 All lifecycle classes (`started`, `terminal`, `deadline`, `health`, `watch-removed`,
 and `exhausted`) bypass `--report-on` and `--report-transitions`. A registration
 delivery failure warns with the backend's stderr and records `undelivered`.
-Transient failures leave the watch active for retry; an unroutable recipient
-(`Agent not found` or `ambiguous agent`) marks it `unroutable` and stops
-sweeping until `poke`.
+Transient failures leave the watch active and retry delivery on subsequent
+sweeps (bounded at 10 consecutive failed sweeps before marking `unroutable`);
+an unroutable recipient (`Agent not found`, `ambiguous agent`, or
+`agent is archived`) marks it `unroutable` immediately. While a watch is
+`undelivered` or `unroutable`, it keeps probing on each sweep and recording
+state changes locally (updating `undelivered` to the latest pending report) so a
+terminal state is never lost; only delivery is parked when `unroutable`, until
+`poke` re-sends the latest pending report.
 
 Removing a watch that already reported stays silent; terminal, expired, and
 parked watches have already reported. `reap` stays silent because it removes
@@ -216,8 +221,9 @@ paseo-monitor poke <id>
 paseo-monitor ls
 paseo-monitor rm <id> | --all
 paseo-monitor reap
-`poke` probes out of band and resumes a parked or unroutable watch. For an
-unroutable watch, fix the recipient before poking so the preserved report can
-be retried. `reap` removes only watches whose terminal or expired deadline is
-older than the long retention period. Explicit `rm` is the normal cleanup path;
-terminal state is retained for recovery until then.
+`poke` probes out of band, resumes a parked watch, and clears `unroutable`
+delivery parking so the latest pending report (including a terminal state
+recorded while `unroutable`) can be retried. For an unroutable watch, fix the
+recipient before poking. `reap` removes only watches whose terminal or expired
+deadline is older than the long retention period. Explicit `rm` is the normal
+cleanup path; terminal state is retained for recovery until then.
