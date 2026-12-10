@@ -824,20 +824,39 @@ class DeliveryLifecycleTests(unittest.TestCase):
         self.assertEqual((dup_dir / "state").read_text().strip(), "unroutable")
         self.assertIn('ambiguous agent "dup"', captured.getvalue())
 
-    def test_deliver_paseo_queue_rejected_and_none_opts_out(self):
-        paseo = self._script("paseo", "case \"$1\" in ls) printf '[]\\n';; send) exit 0;; *) exit 2;; esac")
+    def test_deliver_paseo_queue_deprecated_alias_and_none_opts_out(self):
+        calls = Path(self.temp.name) / "alias-calls"
+        paseo = self._script(
+            "paseo",
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "case \"$1\" in ls) printf '[]\\n';; send) exit 0;; *) exit 2;; esac" % calls,
+        )
         env = dict(os.environ)
         env["PASEO_MONITOR_HOME"] = str(self.root)
         env["PASEO_AGENT_ID"] = "agent-self"
         env["PATH"] = os.pathsep.join([str(self.bin), os.path.dirname(sys.executable), "/usr/bin", "/bin"])
-        rejected = subprocess.run(
+        aliased = subprocess.run(
             [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),
-             "--reason", "legacy", "--terminal", "DONE", "--deliver", "paseo-queue",
-             "--deadline", "+300"],
+             "--reason", "legacy", "--terminal", "DONE", "--no-start-report",
+             "--deliver", "paseo-queue", "--deadline", "+300"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
         )
-        self.assertEqual(rejected.returncode, 2)
-        self.assertIn("paseo-queue was removed", rejected.stderr)
+        self.assertEqual(aliased.returncode, 0, aliased.stderr)
+        self.assertIn(
+            "WARN --deliver paseo-queue is deprecated; native Paseo queue delivery is now the default when --report-to is set",
+            aliased.stderr,
+        )
+        self.assertIn("delivery is best-effort", aliased.stdout)
+        aliased_id = aliased.stdout.split()[1]
+        aliased_dir = self.root / "watches" / aliased_id
+        aliased_spec = PM.read_spec(aliased_dir / "spec")
+        self.assertEqual(aliased_spec.get("deliver"), str(paseo))
+        self.assertEqual(aliased_spec.get("deliver_mode"), "paseo")
+        self.mode.write_text("DONE\n")
+        PM.pm_sweep_watch(self._due(aliased_id), self.config)
+        self.assertEqual((aliased_dir / "state").read_text().strip(), "terminal")
+        self.assertIn("send --behavior queue --no-wait agent-self MONITOR REPORT", calls.read_text())
+        self.mode.write_text("RUNNING\n")
 
         defaulted = subprocess.run(
             [sys.executable, str(MODULE_PATH), "watch", "--script", str(self.probe),

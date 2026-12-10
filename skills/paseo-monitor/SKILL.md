@@ -159,8 +159,9 @@ next action; one evidence line citing an artifact; and prohibitions. `branch`
 and `sha` are recommended label keys for `--label`, never CLI flags.
 
 Other common watch options are `--max-fires N`, `--no-start-report`, and
-`--deliver paseo|none|COMMAND`; the complete syntax is shown by
-`paseo-monitor --help`.
+`--deliver paseo|none|COMMAND` (`--deliver paseo-queue` is accepted as a
+deprecated alias of native delivery with a warning); the complete syntax is
+shown by `paseo-monitor --help`.
 
 ### Labels and prohibitions
 

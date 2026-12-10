@@ -22,8 +22,8 @@ Agent IDs, ID prefixes, and unique agent names in `--report-to` resolve via
 to record locally without delivery; with no backend, registration and `status`
 explicitly say `delivery=none-configured` and reports remain in the local watch
 log only. `--deliver <command>` pipes reports to an arbitrary executable; the
-retired `--deliver paseo-queue` flag is rejected with exit 2. Terminal
-transitions are reported by default;
+deprecated `--deliver paseo-queue` flag warns and aliases to native `paseo`
+delivery. Terminal transitions are reported by default;
 `--report-transitions` opts into intermediate changes, and `--report-on`
 narrows them to selected tokens. At registration, once the synchronous probe
 succeeds, it emits a `class=started` report by default for a non-terminal first

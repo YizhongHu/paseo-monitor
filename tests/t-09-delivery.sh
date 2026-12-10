@@ -83,12 +83,19 @@ assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait 1111111
 assert_eq "$(cat "$PM_HOME/watches/$named_id/fires")" 1 "named recipient fire"
 : > "$MOCK_DIR/agents.json"
 
-# Legacy --deliver paseo-queue is rejected; --deliver none opts out.
+# Legacy --deliver paseo-queue is a deprecated alias of native delivery; --deliver none opts out.
+: > "$MOCK_DIR/calls.log"
+: > "$MOCK_DIR/send.log"
 printf 'RUNNING\n' > "$SANDBOX/mode"
-if $PMT_BIN watch --script "$SANDBOX/probe" --reason 'legacy flag' --terminal DONE --report-to agent-123 --deliver paseo-queue --deadline +300 2>"$SANDBOX/legacy.err"; then
-    fail "legacy --deliver paseo-queue was accepted"
-fi
-assert_grep "$SANDBOX/legacy.err" 'paseo-queue was removed' "legacy paseo-queue rejection message"
+legacy_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'legacy flag' --terminal DONE --no-start-report --report-to agent-123 --deliver paseo-queue --deadline +300 2>"$SANDBOX/legacy.err")" || fail "legacy --deliver paseo-queue failed"
+assert_grep "$SANDBOX/legacy.err" 'WARN --deliver paseo-queue is deprecated; native Paseo queue delivery is now the default when --report-to is set' "legacy paseo-queue deprecation warning"
+legacy_id=$(printf '%s\n' "$legacy_registration" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+assert_eq "$(sed -n 's/^deliver_mode=//p' "$PM_HOME/watches/$legacy_id/spec")" paseo "legacy alias deliver_mode"
+assert_eq "$(sed -n 's/^deliver=//p' "$PM_HOME/watches/$legacy_id/spec")" "$SANDBOX/bin/paseo" "legacy alias resolved binary"
+printf 'DONE\n' > "$SANDBOX/mode"
+$PMT_BIN _sweep || fail "legacy alias sweep failed"
+assert_grep "$MOCK_DIR/calls.log" 'paseo send --behavior queue --no-wait agent-123 MONITOR REPORT' "legacy alias delivers via paseo send"
+assert_eq "$(cat "$PM_HOME/watches/$legacy_id/fires")" 1 "legacy alias fire"
 optout_registration="$($PMT_BIN watch --script "$SANDBOX/probe" --reason 'opt out' --terminal DONE --no-start-report --report-to agent-123 --deliver none --deadline +300)" || fail "--deliver none registration failed"
 printf '%s\n' "$optout_registration" > "$SANDBOX/optout.out"
 assert_grep "$SANDBOX/optout.out" 'delivery=none-configured' "--deliver none disables delivery"

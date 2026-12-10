@@ -1476,11 +1476,12 @@ def prepare_registration(values, now=None):
         spec.setdefault(key, default)
     deliver_val = str(spec.get("deliver") or "")
     if deliver_val == "paseo-queue":
-        raise ValueError(
-            "--deliver paseo-queue was removed: native Paseo queue delivery "
-            "(paseo send) is now used automatically when --report-to is set"
-        )
-    if deliver_val == "none":
+        deliver_val = "paseo"
+        spec["deliver"] = "paseo"
+        spec["deliver_mode"] = "paseo"
+        if not spec.get("report_to"):
+            raise ValueError("--deliver paseo-queue requires --report-to or PASEO_AGENT_ID")
+    elif deliver_val == "none":
         spec["deliver"] = ""
         spec["deliver_mode"] = ""
     elif not deliver_val:
@@ -1534,6 +1535,12 @@ def register_watch(values, config=CONFIG, now=None, watch_id=None):
                 spec["deliver"] = resolve_binary(requested)
             except FileNotFoundError as exc:
                 raise ValueError("required helper not found: %s" % requested) from exc
+        if str(values.get("deliver") or "") == "paseo-queue":
+            print(
+                "paseo-monitor: WARN --deliver paseo-queue is deprecated; "
+                "native Paseo queue delivery is now the default when --report-to is set",
+                file=sys.stderr,
+            )
         context = spec.get("context", "")
         spec.pop("context", None)
         spec.pop("state", None)

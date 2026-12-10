@@ -1578,11 +1578,13 @@ pm_watch_main() {
     esac
     pm_kind_helper "$pwm_kind" || return 2
     pwm_helper="$PM_RESOLVED_BINARY"
+    pwm_deprecated_queue=0
     if [ "$pwm_deliver" = paseo-queue ]; then
-        echo "paseo-monitor: --deliver paseo-queue was removed: native Paseo queue delivery (paseo send) is now used automatically when --report-to is set" >&2
-        return 2
-    fi
-    if [ "$pwm_deliver" = none ]; then
+        [ -n "$pwm_report_to" ] || { echo "paseo-monitor: --deliver paseo-queue requires --report-to or PASEO_AGENT_ID" >&2; return 2; }
+        pwm_deliver=paseo
+        pwm_deliver_mode=paseo
+        pwm_deprecated_queue=1
+    elif [ "$pwm_deliver" = none ]; then
         pwm_deliver=""
         pwm_deliver_mode=""
     elif [ -z "$pwm_deliver" ] && [ -n "$pwm_report_to" ]; then
@@ -1598,6 +1600,9 @@ pm_watch_main() {
         pwm_deliver_name="$pwm_deliver"
         pm_resolve_binary "$pwm_deliver_name" || return 2
         pwm_deliver="$PM_RESOLVED_BINARY"
+    fi
+    if [ "$pwm_deprecated_queue" -eq 1 ]; then
+        echo "paseo-monitor: WARN --deliver paseo-queue is deprecated; native Paseo queue delivery is now the default when --report-to is set" >&2
     fi
     case "$pwm_kind" in
         agent|globus)
