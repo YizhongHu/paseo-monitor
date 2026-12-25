@@ -1542,3 +1542,325 @@ class PublicCliFixTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PASS: CLI, report envelope, specs, state layout", result.stdout)
+
+
+class LocalSlurmAndLinuxRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "home"
+        self.bin = Path(self.temp.name) / "bin"
+        self.bin.mkdir()
+        self.repo_root = MODULE_PATH.parents[1]
+        self.config = PM.Config(
+            home=self.root, log_max_bytes=100000, lock_grace_seconds=0,
+            backoff_scale=0, fast_sweep=True, probe_timeout=2,
+        )
+        self.old_env = dict(os.environ)
+        os.environ["PATH"] = str(self.bin) + os.pathsep + self.old_env.get("PATH", "")
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.temp.cleanup()
+
+    def _script(self, name, body, directory=None):
+        target_dir = self.bin if directory is None else Path(directory)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        path = target_dir / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def _register(self, values):
+        values = dict(values)
+        values.setdefault("deadline", str(int(time.time()) + 300))
+        return PM.register_watch(values, config=self.config, now=int(time.time()))
+
+    def _due(self, watch_id):
+        directory = self.root / "watches" / watch_id
+        (directory / "nextDue").write_text("0\n")
+        return directory
+
+    def test_slurm_local_mode_without_host_and_with_local_host(self):
+        ssh_calls = Path(self.temp.name) / "ssh-calls"
+        self._script(
+            "ssh",
+            "printf '%%s\\n' \"$*\" >> '%s'\nexit 99" % ssh_calls,
+        )
+        self._script("sacct", "printf ''\nexit 0")
+        self._script("squeue", "printf 'PENDING|Priority\\n'\nexit 0")
+
+        # Omitting --host runs locally with target=local:<job>.
+        lag_id, lag_obs = self._register({
+            "kind": "slurm", "job": "5001", "no_start_report": True,
+        })
+        self.assertEqual(lag_obs.token, "PENDING")
+        lag_dir = self.root / "watches" / lag_id
+        self.assertEqual(PM.watch_target(PM.read_spec(lag_dir / "spec")), "local:5001")
+        self.assertIn("target=local:5001", PM.status(lag_dir, self.config))
+
+        self._script("sacct", "printf 'CANCELLED by 42\\n'\nexit 0")
+        PM.pm_sweep_watch(self._due(lag_id), self.config)
+        self.assertEqual((lag_dir / "last").read_text().strip(), "CANCELLED")
+        self.assertEqual((lag_dir / "state").read_text().strip(), "terminal")
+
+        # --host local with --with-reason runs sacct + squeue directly and
+        # ignores squeue Invalid job id once sacct returns COMPLETED.
+        self._script("sacct", "printf 'PENDING\\n'\nexit 0")
+        self._script("squeue", "printf 'PENDING|Priority\\n'\nexit 0")
+        reason_id, reason_obs = self._register({
+            "kind": "slurm", "host": "local", "job": "5002",
+            "with_reason": "1", "no_start_report": True,
+        })
+        self.assertEqual(reason_obs.token, "PENDING:Priority")
+        reason_dir = self.root / "watches" / reason_id
+        self.assertEqual(PM.watch_target(PM.read_spec(reason_dir / "spec")), "local:5002")
+
+        self._script("sacct", "printf 'COMPLETED\\n'\nexit 0")
+        self._script(
+            "squeue",
+            "printf 'slurm_load_jobs error: Invalid job id specified\\n' >&2\nexit 1",
+        )
+        PM.pm_sweep_watch(self._due(reason_id), self.config)
+        self.assertEqual((reason_dir / "last").read_text().strip(), "COMPLETED")
+        self.assertEqual((reason_dir / "state").read_text().strip(), "terminal")
+        self.assertEqual((reason_dir / "health").read_text().strip(), "0 healthy")
+        self.assertNotIn("PROBE-FAIL", (reason_dir / "log").read_text())
+
+        # Real squeue controller outage in local --with-reason mode is network failure.
+        self._script("sacct", "printf 'RUNNING\\n'\nexit 0")
+        self._script("squeue", "printf 'RUNNING|None\\n'\nexit 0")
+        outage_id, _ = self._register({
+            "kind": "slurm", "job": "5003", "with_reason": "1",
+            "no_start_report": True,
+        })
+        self._script(
+            "squeue",
+            "printf 'slurm_load_jobs error: Unable to contact slurm controller\\n' >&2\nexit 1",
+        )
+        PM.pm_sweep_watch(self._due(outage_id), self.config)
+        outage_dir = self.root / "watches" / outage_id
+        self.assertEqual((outage_dir / "health").read_text().strip(), "1 network")
+
+        # Local timeout applies both without and with --with-reason.
+        short_config = replace(self.config, probe_timeout=0.2)
+        self._script("sacct", "sleep 2\nprintf 'RUNNING\\n'")
+        out, err = self.root / "t.out", self.root / "t.err"
+        rc = PM.run_registered_probe(lag_dir, out, err, short_config)
+        self.assertEqual(rc, 124)
+
+        self._script("sacct", "printf 'RUNNING\\n'\nexit 0")
+        self._script("squeue", "sleep 2\nprintf 'RUNNING|None\\n'")
+        rc_reason = PM.run_registered_probe(outage_dir, out, err, short_config)
+        self.assertEqual(rc_reason, 124)
+
+        # Validation: cadence floor and required --job still hold.
+        self._script("sacct", "printf 'RUNNING\\n'\nexit 0")
+        with self.assertRaises(ValueError):
+            self._register({"kind": "slurm", "job": "5004", "interval": "119"})
+        with self.assertRaises(ValueError):
+            self._register({"kind": "slurm"})
+
+        # Missing sacct returns rc=127 (config class).
+        saved_path = os.environ["PATH"]
+        try:
+            os.environ["PATH"] = str(self.root / "empty-path")
+            missing_rc = PM.run_registered_probe(lag_dir, out, err, self.config)
+            self.assertEqual(missing_rc, 127)
+            self.assertEqual(PM.health_failure_class(missing_rc, err.read_text()), "config")
+        finally:
+            os.environ["PATH"] = saved_path
+
+        self.assertFalse(ssh_calls.exists(), "local Slurm mode must never invoke ssh")
+
+    def test_resolve_python3_versioned_discovery_and_marker_rule(self):
+        resolver = str(self.repo_root / "bin" / "resolve-python3")
+        cand_dir = Path(self.temp.name) / "py-cands"
+        broken = self._script(
+            "python3",
+            "printf 'xcrun: error: invalid active developer path\\n' >&2\nexit 0",
+            directory=cand_dir,
+        )
+        old36 = self._script(
+            "python3.6",
+            "printf 'PASEO_MONITOR_PYTHON_TOO_OLD 3 6\\n'\nexit 0",
+            directory=cand_dir,
+        )
+        broken13 = self._script(
+            "python3.13",
+            "printf 'not a valid marker\\n'\nexit 0",
+            directory=cand_dir,
+        )
+        py39 = self._script(
+            "python3.9",
+            "printf 'PASEO_MONITOR_PYTHON_OK 3 9\\n'\nexit 0",
+            directory=cand_dir,
+        )
+        py312 = self._script(
+            "python3.12",
+            "printf 'PASEO_MONITOR_PYTHON_OK 3 12\\n'\nexit 0",
+            directory=cand_dir,
+        )
+        self._script(
+            "python3.12-config",
+            "printf 'PASEO_MONITOR_PYTHON_OK 3 12\\n'\nexit 0",
+            directory=cand_dir,
+        )
+
+        # Explicit candidate order rejects exit-0 broken shim and 3.6, accepts 3.12.
+        explicit = subprocess.run(
+            ["sh", resolver, str(broken), str(old36), str(broken13), str(py312)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(explicit.stdout.strip(), str(py312))
+
+        # Automatic PATH discovery skips broken python3/python3.13 and picks
+        # highest valid versioned python3.<minor> (3.12 over 3.9).
+        env = dict(os.environ)
+        env.pop("PASEO_MONITOR_PYTHON", None)
+        env["PASEO_MONITOR_SYSTEM_PYTHON"] = str(old36)
+        env["PATH"] = str(cand_dir)
+        auto = subprocess.run(
+            ["/bin/sh", resolver],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(auto.returncode, 0, auto.stderr)
+        self.assertEqual(auto.stdout.strip(), str(py312))
+
+        # PASEO_MONITOR_PYTHON override is verified via probe, never trusted blindly.
+        env_override = dict(env, PASEO_MONITOR_PYTHON=str(py39))
+        override = subprocess.run(
+            ["/bin/sh", resolver],
+            env=env_override, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertEqual(override.stdout.strip(), str(py39))
+
+        env_bad_override = dict(env, PASEO_MONITOR_PYTHON=str(broken))
+        fallback = subprocess.run(
+            ["/bin/sh", resolver],
+            env=env_bad_override, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertEqual(fallback.stdout.strip(), str(py312))
+
+        # All-invalid explicit candidates exit 1.
+        none_ok = subprocess.run(
+            ["sh", resolver, str(broken), str(old36)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(none_ok.returncode, 1)
+
+    def test_sweep_and_sweep_loop_sigterm(self):
+        env = dict(os.environ, PASEO_MONITOR_HOME=str(self.root))
+        one = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "sweep"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(one.returncode, 0, one.stderr)
+        self.assertTrue((self.root / "sweep.beacon").is_file())
+
+        for bad_args in (["sweep", "--loop"], ["sweep", "--loop", "0"],
+                         ["sweep", "--loop", "abc"], ["sweep", "--unknown"]):
+            bad = subprocess.run(
+                [sys.executable, str(MODULE_PATH)] + bad_args,
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            self.assertEqual(bad.returncode, 2, bad_args)
+
+        proc = subprocess.Popen(
+            [sys.executable, str(MODULE_PATH), "sweep", "--loop", "1"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            log_file = self.root / "sweep.log"
+            while time.time() < deadline:
+                if log_file.is_file() and log_file.read_text().count(" SWEEP ") >= 3:
+                    break
+                time.sleep(0.1)
+            self.assertGreaterEqual(log_file.read_text().count(" SWEEP "), 3)
+            proc.terminate()
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse((self.root / "sweep.lock").exists())
+
+    def test_linux_install_and_uninstall_without_launchd(self):
+        fake_home = Path(self.temp.name) / "linux-home"
+        fake_home.mkdir()
+        fake_bin = Path(self.temp.name) / "linux-bin"
+        fake_bin.mkdir()
+        # Shadow python3 with a broken/old interpreter and expose a real 3.8+
+        # interpreter only under a versioned name (python3.12).
+        fake_old = self._script(
+            "python3",
+            "printf 'PASEO_MONITOR_PYTHON_TOO_OLD 3 6\\n'\nexit 0",
+            directory=fake_bin,
+        )
+        fake_py312 = self._script(
+            "python3.12",
+            "exec '%s' \"$@\"" % sys.executable,
+            directory=fake_bin,
+        )
+        pm_home = fake_home / ".paseo-monitor"
+        env = dict(os.environ)
+        env.pop("PASEO_MONITOR_PYTHON", None)
+        env["HOME"] = str(fake_home)
+        env["PASEO_MONITOR_HOME"] = str(pm_home)
+        env["PASEO_MONITOR_OS"] = "Linux"
+        env["PASEO_MONITOR_SYSTEM_PYTHON"] = str(fake_old)
+        env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
+        install = subprocess.run(
+            ["sh", str(self.repo_root / "install.sh")],
+            cwd=str(self.repo_root), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+        self.assertIn("SUCCESS - installed", install.stdout)
+        self.assertIn("sweep --loop 60", install.stdout)
+        self.assertFalse((fake_home / "Library" / "LaunchAgents").exists())
+
+        wrapper = fake_home / ".local" / "lib" / "paseo-monitor" / "paseo-monitor"
+        entrypoint = fake_home / ".local" / "bin" / "paseo-monitor"
+        self.assertTrue(wrapper.is_file())
+        self.assertTrue(entrypoint.is_symlink())
+        self.assertIn(str(fake_py312), wrapper.read_text())
+
+        # Installed launcher works even though python3 on PATH is fake 3.6.
+        help_run = subprocess.run(
+            [str(entrypoint), "--help"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        self.assertIn("sweep [--loop <seconds>]", help_run.stdout)
+
+        for skill_root in (".claude/skills", ".codex/skills", ".agents/skills"):
+            self.assertTrue((fake_home / skill_root / "paseo-monitor" / "SKILL.md").is_file())
+
+        # Create dummy watch state to ensure uninstall preserves state.
+        marker = pm_home / "watches" / "keep-me"
+        marker.mkdir(parents=True, exist_ok=True)
+        (marker / "state").write_text("active\n")
+
+        reinstall = subprocess.run(
+            ["sh", str(self.repo_root / "install.sh")],
+            cwd=str(self.repo_root), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(reinstall.returncode, 0, reinstall.stdout + reinstall.stderr)
+
+        uninstall = subprocess.run(
+            ["sh", str(self.repo_root / "install.sh"), "uninstall"],
+            cwd=str(self.repo_root), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
+        self.assertFalse(entrypoint.exists())
+        self.assertFalse(wrapper.exists())
+        self.assertTrue((marker / "state").is_file())

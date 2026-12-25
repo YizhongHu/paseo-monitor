@@ -56,7 +56,7 @@ umask 077
 
 pm_kind_table() {
     printf '%s\n' \
-        'slurm | Slurm job state | --host <host> --job <id> [--report-transitions] [--report-on <tokens>] [--with-reason] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions' \
+        'slurm | Slurm job state | [--host <host|local>] --job <id> [--report-transitions] [--report-on <tokens>] [--with-reason] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions' \
         'pbs | PBS job state | --host <host> --job <id> [--report-transitions] [--report-on <tokens>] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions' \
         'globus | Globus transfer status | --task <id> --deadline <when> | floor=60 | default=300' \
         'agent | Paseo agent status | --agent <id> [--report-on <tokens>] [--dwell <sweeps>] --deadline <when> | floor=60 | default=60, dwell=2' \
@@ -102,6 +102,8 @@ Subcommands:
   # --max-fires reports one exhausted event at the cap and keeps observing.
   reap
       Drop watches and graveyard entries expired beyond the retention period.
+  sweep [--loop <seconds>]
+      Run one stateless sweep, or loop every <seconds> until SIGTERM/SIGINT.
   _sweep
       Run one stateless sweep; used by launchd.
   help | --help | -h
@@ -137,11 +139,11 @@ EOF
 
 # --- Fixed-name shell primitives copied from paseo-queue -----------------
 pm_file_size() {
-    stat -f %z "$1" 2>/dev/null || stat -c %s "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null
+    stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null
 }
 
 pm_dir_mtime() {
-    stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
 }
 
 pm_log_path() {
@@ -584,6 +586,10 @@ pm_run_remote_probe() {
     return "$prr_rc"
 }
 
+pm_slurm_is_local() {
+    [ -z "${1:-}" ] || [ "$1" = local ]
+}
+
 pm_slurm_probe_output() {
     # pm_slurm_probe_output <watch-dir> <stdout> -- map sacct/squeue artifacts.
     pspo_dir="$1"
@@ -830,6 +836,52 @@ pm_run_registered_probe() {
             pm_run_with_timeout "$PM_PROBE_TIMEOUT" "$prp_out" "$prp_err" "$prp_dir/probe"
             ;;
         slurm)
+            if pm_slurm_is_local "$prp_host"; then
+                if [ "$prp_with_reason" = 1 ]; then
+                    prp_start="$(pm_now)"
+                    pm_run_with_timeout "$PM_PROBE_TIMEOUT" "$prp_out" "$prp_err" \
+                        sacct -X -j "$prp_job" --parsable2 --noheader --format=State
+                    prp_sacct_rc=$?
+                    if [ "$prp_sacct_rc" -eq 124 ] || [ "$prp_sacct_rc" -eq 127 ]; then
+                        return "$prp_sacct_rc"
+                    fi
+                    prp_elapsed=$(( $(pm_now) - prp_start ))
+                    prp_rem=$(( PM_PROBE_TIMEOUT - prp_elapsed ))
+                    if [ "$prp_rem" -le 0 ]; then
+                        return 124
+                    fi
+                    pm_run_with_timeout "$prp_rem" "${prp_out}.sq" "${prp_err}.sq" \
+                        squeue -h -j "$prp_job" -o '%T|%R'
+                    prp_squeue_rc=$?
+                    prp_squeue_err="$(cat "${prp_err}.sq" 2>/dev/null || printf '')"
+                    if [ "$prp_sacct_rc" -eq 0 ] && [ "$prp_squeue_rc" -ne 0 ]; then
+                        case "$prp_squeue_err" in
+                            *"Invalid job id"*|*"invalid job id"*)
+                                prp_squeue_rc=0
+                                prp_squeue_err=""
+                                ;;
+                        esac
+                    fi
+                    printf '\nPASEO_MONITOR_SQUEUE\n' >> "$prp_out"
+                    [ -f "${prp_out}.sq" ] && cat "${prp_out}.sq" >> "$prp_out"
+                    [ -n "$prp_squeue_err" ] && printf '%s\n' "$prp_squeue_err" >> "$prp_err"
+                    rm -f "${prp_out}.sq" "${prp_err}.sq"
+                    if [ "$prp_sacct_rc" -ne 0 ]; then
+                        prp_rc="$prp_sacct_rc"
+                    else
+                        prp_rc="$prp_squeue_rc"
+                    fi
+                    [ "$prp_rc" -eq 0 ] || return "$prp_rc"
+                    pm_slurm_probe_output "$prp_dir" "$prp_out"
+                    return 0
+                fi
+                pm_run_with_timeout "$PM_PROBE_TIMEOUT" "$prp_out" "$prp_err" \
+                    sacct -X -j "$prp_job" --parsable2 --noheader --format=State
+                prp_rc=$?
+                [ "$prp_rc" -eq 0 ] || return "$prp_rc"
+                pm_slurm_probe_output "$prp_dir" "$prp_out"
+                return 0
+            fi
             if [ "$prp_with_reason" = 1 ]; then
                 prp_job_q="$(pm_remote_shell_quote "$prp_job")"
                 prp_slurm_cmd="sacct -X -j $prp_job_q --parsable2 --noheader --format=State; prp_sacct_rc=\$?; printf '\\nPASEO_MONITOR_SQUEUE\\n'; exec 3>&1; prp_squeue_err=\$(squeue -h -j $prp_job_q -o '%T|%R' 2>&1 1>&3 3>&-); prp_squeue_rc=\$?; exec 3>&-; if [ \"\$prp_sacct_rc\" -eq 0 ] && [ \"\$prp_squeue_rc\" -ne 0 ]; then case \"\$prp_squeue_err\" in *\"Invalid job id\"*|*\"invalid job id\"*) prp_squeue_rc=0; prp_squeue_err=\"\" ;; esac; fi; [ -n \"\$prp_squeue_err\" ] && printf '%s\\n' \"\$prp_squeue_err\" >&2; if [ \"\$prp_sacct_rc\" -ne 0 ]; then (exit \"\$prp_sacct_rc\"); else (exit \"\$prp_squeue_rc\"); fi"
@@ -1132,7 +1184,15 @@ pm_watch_target() {
     pwt_dir="$1"
     pwt_kind="$(pm_spec_value kind "$pwt_dir/spec")"
     case "$pwt_kind" in
-        slurm) printf '%s:%s\n' "$(pm_spec_value host "$pwt_dir/spec")" "$(pm_spec_value job "$pwt_dir/spec")" ;;
+        slurm)
+            pwt_host="$(pm_spec_value host "$pwt_dir/spec")"
+            pwt_job="$(pm_spec_value job "$pwt_dir/spec")"
+            if pm_slurm_is_local "$pwt_host"; then
+                printf 'local:%s\n' "$pwt_job"
+            else
+                printf '%s:%s\n' "$pwt_host" "$pwt_job"
+            fi
+            ;;
         pbs) printf '%s:%s\n' "$(pm_spec_value host "$pwt_dir/spec")" "$(pm_spec_value job "$pwt_dir/spec")" ;;
         globus) printf '%s\n' "$(pm_spec_value task "$pwt_dir/spec")" ;;
         agent) printf '%s\n' "$(pm_spec_value agent "$pwt_dir/spec")" ;;
@@ -1678,7 +1738,7 @@ pm_watch_main() {
         [ -f "$pwm_script" ] && [ -x "$pwm_script" ] || { echo "paseo-monitor: script must be an executable file: $pwm_script" >&2; return 2; }
     fi
     case "$pwm_kind" in
-        slurm) [ -n "$pwm_host" ] && [ -n "$pwm_job" ] || { echo "paseo-monitor: slurm needs --host and --job" >&2; return 2; } ;;
+        slurm) [ -n "$pwm_job" ] || { echo "paseo-monitor: slurm needs --job" >&2; return 2; } ;;
         pbs) [ -n "$pwm_host" ] && [ -n "$pwm_job" ] || { echo "paseo-monitor: pbs needs --host and --job" >&2; return 2; } ;;
         globus) [ -n "$pwm_task" ] || { echo "paseo-monitor: globus needs --task" >&2; return 2; } ;;
         agent) [ -n "$pwm_agent" ] || { echo "paseo-monitor: agent needs --agent" >&2; return 2; } ;;
@@ -2202,6 +2262,38 @@ pm_poke() {
 }
 
 
+pm_sweep_cli() {
+    if [ "$#" -eq 0 ]; then
+        pm_sweep
+        return $?
+    fi
+    if [ "$#" -eq 2 ] && [ "$1" = --loop ]; then
+        pm_valid_uint "$2" && [ "$2" -ge 1 ] || {
+            echo "paseo-monitor: sweep --loop requires a positive integer number of seconds" >&2
+            return 2
+        }
+        pm_loop_interval="$2"
+        pm_loop_stop=0
+        pm_loop_sleep_pid=""
+        trap 'pm_loop_stop=1; [ -n "$pm_loop_sleep_pid" ] && kill "$pm_loop_sleep_pid" 2>/dev/null || :' INT TERM
+        while [ "$pm_loop_stop" -eq 0 ]; do
+            ( pm_sweep )
+            [ "$pm_loop_stop" -eq 0 ] || break
+            sleep "$pm_loop_interval" &
+            pm_loop_sleep_pid=$!
+            wait "$pm_loop_sleep_pid" 2>/dev/null || :
+            pm_loop_sleep_pid=""
+        done
+        return 0
+    fi
+    if [ "$1" = --loop ]; then
+        echo "paseo-monitor: sweep --loop requires a positive integer number of seconds" >&2
+        return 2
+    fi
+    printf 'paseo-monitor: unknown sweep option: %s\n' "$1" >&2
+    return 2
+}
+
 if [ "${PM_SOURCE_ONLY:-0}" -ne 1 ]; then
     if [ "$(id -u)" = 0 ]; then
         printf 'paseo-monitor: refusing to run as root\n' >&2
@@ -2223,6 +2315,10 @@ if [ "${PM_SOURCE_ONLY:-0}" -ne 1 ]; then
             ;;
         ls)
             pm_ls
+            ;;
+        sweep)
+            shift
+            pm_sweep_cli "$@"
             ;;
         _sweep)
             pm_sweep

@@ -32,6 +32,8 @@ Subcommands:
   # --max-fires reports one exhausted event at the cap and keeps observing.
   reap
       Drop watches and graveyard entries expired beyond the retention period.
+  sweep [--loop <seconds>]
+      Run one stateless sweep, or loop every <seconds> until SIGTERM/SIGINT.
   _sweep
       Run one stateless sweep; used by launchd.
   help | --help | -h
@@ -62,7 +64,7 @@ The external names above are never read below startup. Probes inherit the
 calling environment deliberately; credentials such as SSH_AUTH_SOCK matter.
 
 Kind table:
-slurm | Slurm job state | --host <host> --job <id> [--report-transitions] [--report-on <tokens>] [--with-reason] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions
+slurm | Slurm job state | [--host <host|local>] --job <id> [--report-transitions] [--report-on <tokens>] [--with-reason] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions
 pbs | PBS job state | --host <host> --job <id> [--report-transitions] [--report-on <tokens>] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions
 globus | Globus transfer status | --task <id> --deadline <when> | floor=60 | default=300
 agent | Paseo agent status | --agent <id> [--report-on <tokens>] [--dwell <sweeps>] --deadline <when> | floor=60 | default=60, dwell=2

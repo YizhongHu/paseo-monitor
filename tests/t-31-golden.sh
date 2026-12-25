@@ -7,6 +7,17 @@ setup
 trap teardown EXIT
 PASEO_MONITOR_LOG_MAX_BYTES=100000
 export PASEO_MONITOR_LOG_MAX_BYTES
+# Isolate HOME and mock launchctl so golden TRIGGER state does not depend on
+# whether launchd is installed on the host running the test suite.
+HOME="$SANDBOX/home"
+export HOME
+mkdir -p "$HOME/Library/LaunchAgents"
+printf '<!-- paseo-monitor: managed launchd agent -->\n' > "$HOME/Library/LaunchAgents/com.paseo-monitor.sweep.plist"
+cat > "$SANDBOX/bin/launchctl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$SANDBOX/bin/launchctl"
 
 PMT_REFERENCE_BIN="$PMT_REPO_ROOT/reference/paseo-monitor.sh"
 GOLDEN_DIR="$PMT_REPO_ROOT/tests/golden"

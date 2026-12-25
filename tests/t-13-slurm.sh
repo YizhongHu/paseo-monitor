@@ -206,4 +206,71 @@ $PMT_BIN _sweep || fail "ssh-fail sweep failed"
 assert_eq "$(cat "$net_dir/health")" '1 network' "ssh rc 255 network health"
 assert_grep "$net_dir/log" 'PROBE-FAIL class=network count=1 rc=255' "ssh rc 255 PROBE-FAIL"
 
-echo PASS: Slurm accounting, terminal, anomaly, reason, and SSH-round-trip behavior
+# Local Slurm mode (no --host or --host local) runs sacct/squeue directly
+# without invoking ssh, including --with-reason Invalid job id handling.
+for prior_watch in "$PM_HOME"/watches/*; do
+    [ -d "$prior_watch" ] && printf '%s\n' 9999999999 > "$prior_watch/nextDue"
+done
+cat > "$SANDBOX/bin/ssh" <<'EOF'
+#!/bin/sh
+printf 'UNEXPECTED SSH: %s\n' "$*" >> "$MOCK_DIR/local-ssh.log"
+exit 99
+EOF
+chmod +x "$SANDBOX/bin/ssh"
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'RUNNING\n'
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'RUNNING|None\n'
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+
+local_reg="$($PMT_BIN watch --kind slurm --job local-1 --no-start-report --deadline +300)" || fail "local slurm (no host) registration failed"
+local_id=$(printf '%s\n' "$local_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+local_dir="$PM_HOME/watches/$local_id"
+assert_eq "$(cat "$local_dir/last")" RUNNING "local slurm initial state"
+$PMT_BIN status "$local_id" > "$SANDBOX/local-status.out"
+assert_grep "$SANDBOX/local-status.out" 'target=local:local-1' "local slurm target format"
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'COMPLETED\n'
+EOF
+chmod +x "$SANDBOX/bin/sacct"
+printf '%s\n' 0 > "$local_dir/nextDue"
+$PMT_BIN _sweep || fail "local slurm sweep failed"
+assert_eq "$(cat "$local_dir/last")" COMPLETED "local slurm terminal token"
+assert_eq "$(cat "$local_dir/state")" terminal "local slurm terminal state"
+
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'PENDING\n'
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'PENDING|Priority\n'
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+local_reason_reg="$($PMT_BIN watch --kind slurm --host local --job local-2 --with-reason --no-start-report --deadline +300)" || fail "local slurm (--host local) registration failed"
+local_reason_id=$(printf '%s\n' "$local_reason_reg" | sed -n 's/^watch \([^ ]*\) registered.*/\1/p')
+local_reason_dir="$PM_HOME/watches/$local_reason_id"
+assert_eq "$(cat "$local_reason_dir/last")" PENDING:Priority "local slurm with_reason token"
+cat > "$SANDBOX/bin/sacct" <<'EOF'
+#!/bin/sh
+printf 'COMPLETED\n'
+EOF
+cat > "$SANDBOX/bin/squeue" <<'EOF'
+#!/bin/sh
+printf 'slurm_load_jobs error: Invalid job id specified\n' >&2
+exit 1
+EOF
+chmod +x "$SANDBOX/bin/sacct" "$SANDBOX/bin/squeue"
+printf '%s\n' 0 > "$local_reason_dir/nextDue"
+$PMT_BIN _sweep || fail "local slurm with_reason sweep failed"
+assert_eq "$(cat "$local_reason_dir/last")" COMPLETED "local slurm with_reason completed"
+assert_eq "$(cat "$local_reason_dir/state")" terminal "local slurm with_reason terminal"
+assert_eq "$(cat "$local_reason_dir/health")" '0 healthy' "local slurm with_reason healthy"
+[ ! -f "$MOCK_DIR/local-ssh.log" ] || fail "local slurm invoked ssh"
+
+echo PASS: Slurm accounting, terminal, anomaly, reason, local, and SSH-round-trip behavior
