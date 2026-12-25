@@ -8,14 +8,39 @@ primitives that can read watches written by the shell implementation.
 
 from __future__ import print_function
 
+import os
+import subprocess
+import sys
+
+if sys.version_info < (3, 8) and __name__ == "__main__":
+    if os.environ.get("_PASEO_MONITOR_REEXEC"):
+        sys.stderr.write(
+            "paseo-monitor: Python 3.8+ required (got %d.%d)\n" % sys.version_info[:2]
+        )
+        sys.exit(1)
+    _resolver = os.path.join(os.path.dirname(os.path.realpath(__file__)), "resolve-python3")
+    _target = ""
+    if os.path.isfile(_resolver) and os.access(_resolver, os.X_OK):
+        _proc = subprocess.Popen(
+            [_resolver], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        _out, _ = _proc.communicate()
+        if _proc.returncode == 0:
+            _target = _out.decode("utf-8", "replace").strip()
+    if _target and os.path.realpath(_target) != os.path.realpath(sys.executable):
+        os.environ["_PASEO_MONITOR_REEXEC"] = "1"
+        os.execv(_target, [_target] + sys.argv)
+    sys.stderr.write(
+        "paseo-monitor: Python 3.8+ required (got %d.%d)\n" % sys.version_info[:2]
+    )
+    sys.exit(1)
+
 import argparse
 import json
-import os
 import re
 import shutil
 import signal
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -821,6 +846,52 @@ def _probe_helper(kind, spec, err):
         return None
 
 
+def _slurm_is_local(host):
+    return not host or str(host) == "local"
+
+
+def _run_local_slurm_with_reason(stdout_path, stderr_path, job, config=CONFIG):
+    """Run local sacct and squeue via direct argv within one timeout budget."""
+    deadline = time.monotonic() + config.probe_timeout
+    sacct_res = run_probe(
+        ("sacct", "-X", "-j", job, "--parsable2", "--noheader", "--format=State"),
+        timeout=config.probe_timeout, config=config,
+    )
+    Path(stdout_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(stderr_path).parent.mkdir(parents=True, exist_ok=True)
+    if sacct_res.timed_out or sacct_res.returncode == 127:
+        Path(stdout_path).write_bytes(sacct_res.stdout)
+        Path(stderr_path).write_bytes(sacct_res.stderr)
+        return sacct_res.returncode
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        Path(stdout_path).write_bytes(sacct_res.stdout)
+        Path(stderr_path).write_bytes(sacct_res.stderr)
+        return 124
+    squeue_res = run_probe(
+        ("squeue", "-h", "-j", job, "-o", "%T|%R"),
+        timeout=remaining, config=config,
+    )
+    squeue_rc = squeue_res.returncode
+    squeue_err = squeue_res.stderr.decode("utf-8", "replace")
+    if sacct_res.returncode == 0 and squeue_rc != 0 and "invalid job id" in squeue_err.lower():
+        squeue_rc = 0
+        squeue_err = ""
+    combined_out = _cap(
+        sacct_res.stdout + b"\nPASEO_MONITOR_SQUEUE\n" + squeue_res.stdout,
+        STDOUT_CAP,
+    )
+    err_parts = []
+    if sacct_res.stderr:
+        err_parts.append(sacct_res.stderr.rstrip(b"\n"))
+    if squeue_err:
+        err_parts.append(squeue_err.encode("utf-8", "replace").rstrip(b"\n"))
+    combined_err = _cap(b"\n".join(err_parts) + (b"\n" if err_parts else b""), STDERR_CAP)
+    Path(stdout_path).write_bytes(combined_out)
+    Path(stderr_path).write_bytes(combined_err)
+    return sacct_res.returncode if sacct_res.returncode != 0 else squeue_rc
+
+
 def _spec_probe(directory, spec, out, err, config):
     """Run exactly one registered probe and normalize its observation."""
     kind = spec.get("kind", "")
@@ -851,7 +922,16 @@ def _spec_probe(directory, spec, out, err, config):
         return 0
     if kind == "slurm":
         host, job = spec.get("host", ""), spec.get("job", "")
-        if str(spec.get("with_reason", "")) in ("1", "true", "True"):
+        with_reason = str(spec.get("with_reason", "")) in ("1", "true", "True")
+        if _slurm_is_local(host):
+            if with_reason:
+                rc = _run_local_slurm_with_reason(out, err, job, config=config)
+            else:
+                rc = run_with_timeout(
+                    config.probe_timeout, out, err, "sacct", "-X", "-j", job,
+                    "--parsable2", "--noheader", "--format=State", config=config,
+                )
+        elif with_reason:
             quoted = _shell_quote(job)
             command = (
                 "sacct -X -j %s --parsable2 --noheader --format=State; "
@@ -1049,7 +1129,11 @@ def _cap_envelope(value, limit=2048):
 
 def watch_target(spec):
     kind = spec.get("kind", "")
-    if kind in ("slurm", "pbs"):
+    if kind == "slurm":
+        host = spec.get("host", "")
+        job = spec.get("job", "")
+        return "local:%s" % job if _slurm_is_local(host) else "%s:%s" % (host, job)
+    if kind == "pbs":
         return "%s:%s" % (spec.get("host", ""), spec.get("job", ""))
     if kind == "globus":
         return str(spec.get("task", ""))
@@ -1507,7 +1591,7 @@ def prepare_registration(values, now=None):
         if not source.is_file() or not os.access(str(source), os.X_OK):
             raise ValueError("script must be an executable file: %s" % source)
     required = {
-        "slurm": ("host", "job"), "pbs": ("host", "job"),
+        "slurm": ("job",), "pbs": ("host", "job"),
         "globus": ("task",), "agent": ("agent",), "file-exists": ("path",),
         "git-ref": ("remote", "ref"), "pr-merge": ("repo", "pr"),
     }.get(kind, ())
@@ -1628,10 +1712,8 @@ def register_watch(values, config=CONFIG, now=None, watch_id=None):
                     "agent": "paseo", "globus": "globus", "pr-merge": "gh"
                 }[kind])) from exc
         if kind in ("agent", "globus"):
-            try:
-                spec["python"] = resolve_binary("python3")
-            except FileNotFoundError as exc:
-                raise ValueError("required helper not found: python3") from exc
+            if not spec.get("python"):
+                spec["python"] = os.path.abspath(sys.executable)
         if spec.get("deliver"):
             requested = str(spec["deliver"])
             if requested == "paseo" or os.path.basename(requested) == "paseo":
@@ -2134,8 +2216,32 @@ def sweep(config=CONFIG):
 
 def pm_sweep(config=CONFIG):
     return sweep(config)
+
+
+def sweep_loop(interval, config=CONFIG):
+    """Run stateless sweeps every *interval* seconds until SIGTERM or SIGINT."""
+    stop = threading.Event()
+
+    def _handle_stop(signum, frame):
+        stop.set()
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    try:
+        while not stop.is_set():
+            sweep(config)
+            if stop.wait(interval):
+                break
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+    return 0
+
+
 KIND_TABLE = (
-    "slurm | Slurm job state | --host <host> --job <id> [--report-transitions] [--report-on <tokens>] [--with-reason] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions",
+    "slurm | Slurm job state | [--host <host|local>] --job <id> [--report-transitions] [--report-on <tokens>] [--with-reason] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions",
     "pbs | PBS job state | --host <host> --job <id> [--report-transitions] [--report-on <tokens>] --deadline <when> | floor=120 | default=600 terminal-only, 300 transitions",
     "globus | Globus transfer status | --task <id> --deadline <when> | floor=60 | default=300",
     "agent | Paseo agent status | --agent <id> [--report-on <tokens>] [--dwell <sweeps>] --deadline <when> | floor=60 | default=60, dwell=2",
@@ -2179,6 +2285,8 @@ Subcommands:
   # --max-fires reports one exhausted event at the cap and keeps observing.
   reap
       Drop watches and graveyard entries expired beyond the retention period.
+  sweep [--loop <seconds>]
+      Run one stateless sweep, or loop every <seconds> until SIGTERM/SIGINT.
   _sweep
       Run one stateless sweep; used by launchd.
   help | --help | -h
@@ -2615,6 +2723,19 @@ def refuse_root():
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
+def _cli_sweep(args, config):
+    if not args:
+        sweep(config)
+        return 0
+    if len(args) == 2 and args[0] == "--loop":
+        if not pm_valid_uint(args[1]) or int(args[1]) < 1:
+            return _cli_error("sweep --loop requires a positive integer number of seconds")
+        return sweep_loop(int(args[1]), config=config)
+    if args[0] == "--loop":
+        return _cli_error("sweep --loop requires a positive integer number of seconds")
+    return _cli_error("unknown sweep option: %s" % args[0])
+
+
 def main(argv=None):
     if refuse_root():
         print("paseo-monitor: refusing to run as root", file=sys.stderr)
@@ -2645,6 +2766,8 @@ def main(argv=None):
         return _cli_rm(rest, config)
     if command == "reap":
         return _cli_reap(config)
+    if command == "sweep":
+        return _cli_sweep(rest, config)
     if command == "_sweep":
         sweep(config)
         return 0

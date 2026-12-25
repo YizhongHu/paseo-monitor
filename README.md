@@ -96,6 +96,7 @@ paseo-monitor poke <id>
 paseo-monitor rm <id> | --all | --all-agents
 paseo-monitor reap
 paseo-monitor version | --version
+paseo-monitor sweep [--loop <seconds>]
 paseo-monitor _sweep
 ```
 
@@ -104,7 +105,10 @@ paseo-monitor _sweep
 Common watch options include `--report-transitions`, `--report-on TOK,TOK`,
 `--label k=v`, `--prohibit TEXT`, `--max-fires N`, and
 `--no-start-report`. `--with-reason` is the Slurm reason-detail switch;
-reason tokens in `--report-on` derive it automatically. Slurm and PBS have
+reason tokens in `--report-on` derive it automatically. For `--kind slurm`,
+omitting `--host` or passing `--host local` runs `sacct` (and `squeue` when
+`--with-reason` is enabled) locally via direct argv with the same timeout and
+cadence floors, without SSH. Slurm and PBS have
 120-second floors; their defaults are 600 seconds terminal-only and 300
 seconds when transitions are enabled. Other kind floors and defaults are
 listed by `paseo-monitor kinds` and in the skill table.
@@ -218,14 +222,33 @@ export PATH="$HOME/.local/bin:$PATH"
 paseo-monitor --help
 ```
 
-Installation creates the idempotent symlink
-`~/.local/bin/paseo-monitor -> bin/paseo-monitor` and bootstraps the managed
-launchd user agent `com.paseo-monitor.sweep` with `StartInterval=60` and
-`RunAtLoad=true`. The agent is deliberate: a GUI launchd process carries
-`SSH_AUTH_SOCK` and login-Keychain access required by cluster probes, unlike a
-bare cron process. Re-running the installer safely reloads the marked plist;
+Installation resolves a verified Python 3.8+ interpreter via
+`bin/resolve-python3` (checking `/usr/bin/python3`, `python3` and versioned
+`python3.<minor>` executables on `PATH`, and common fallback locations using
+the stdout marker-and-version check), writes an interpreter-pinned launcher at
+`~/.local/lib/paseo-monitor/paseo-monitor`, and creates the idempotent symlink
+`~/.local/bin/paseo-monitor`.
+
+On macOS, installation also bootstraps the managed launchd user agent
+`com.paseo-monitor.sweep` with `StartInterval=60` and `RunAtLoad=true`. The
+agent is deliberate: a GUI launchd process carries `SSH_AUTH_SOCK` and
+login-Keychain access required by cluster probes, unlike a bare cron process.
+Re-running the installer safely reloads the marked plist;
 `./install.sh uninstall` removes the agent and CLI symlink without deleting
 watch state.
+
+On Linux (no `launchd`), `./install.sh` installs the interpreter-pinned CLI
+launcher and skills without `launchctl` and prints how to run the periodic
+sweeper. Run the sweeper in your host job or user service with:
+
+```sh
+paseo-monitor sweep --loop 60
+```
+
+`sweep --loop <seconds>` executes stateless sweeps on the given cadence and
+exits cleanly on `SIGTERM` or `SIGINT`. One-shot sweeps remain available via
+`paseo-monitor sweep` or `paseo-monitor _sweep`. `./install.sh uninstall`
+removes the CLI launcher and symlink without deleting watch state.
 
 `paseo-monitor version` and `paseo-monitor --version` print
 `paseo-monitor v1.3.0`.
